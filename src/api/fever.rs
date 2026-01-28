@@ -3,6 +3,7 @@ use axum::extract::{Query, State};
 use axum::response::Json;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use tracing::debug;
 
 use crate::db;
 use crate::server::AppState;
@@ -12,12 +13,24 @@ pub async fn handler(
     Query(params): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Json<Value> {
+    debug!(?params, "fever request query params");
+    debug!(body = %String::from_utf8_lossy(&body), "fever request body");
+
     // parse form body (may be empty for GET requests)
     let body_params: HashMap<String, String> =
         serde_urlencoded::from_bytes(&body).unwrap_or_default();
 
+    debug!(?body_params, "fever parsed body params");
+
     let api_key = body_params.get("api_key").cloned().unwrap_or_default();
-    let authed = api_key == state.api_key;
+    let authed = api_key.eq_ignore_ascii_case(&state.api_key);
+
+    debug!(
+        api_key_provided = %api_key,
+        api_key_expected = %state.api_key,
+        authed,
+        "fever auth check"
+    );
 
     let now = chrono::Utc::now().timestamp();
     let mut response = json!({
