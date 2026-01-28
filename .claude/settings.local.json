@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:crates.io)",
+      "WebFetch(domain:freshrss.github.io)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:jocmp.com)",
+      "WebFetch(domain:docs.rs)",
+      "WebFetch(domain:miniflux.app)",
+      "Bash(rustc:*)",
+      "Bash(cargo:*)",
+      "WebFetch(domain:github.com)",
+      "Bash(./target/debug/slurp auth:*)"
+    ]
+  }
+}

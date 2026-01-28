@@ -1,0 +1,16 @@
+[server]
+bind = "127.0.0.1:8080"
+api_key = "83137f7a8fd8a7cae994f09bec2115e1"
+
+[database]
+path = "slurp.db"
+
+[fetcher]
+interval_minutes = 30
+
+[[groups]]
+name = "tech"
+
+[[feeds]]
+url = "https://simonwillison.net/atom/everything/"
+group = "tech"
