@@ -93,7 +93,27 @@ pub async fn handler(
         response["saved_item_ids"] = json!("");
     }
 
-    // POST write ops (mark read/saved) accepted silently as no-ops
+    // handle mark operations from POST body
+    if let (Some(mark), Some(action), Some(id_str)) = (
+        body_params.get("mark"),
+        body_params.get("as"),
+        body_params.get("id"),
+    ) {
+        if let Ok(id) = id_str.parse::<i64>() {
+            match (mark.as_str(), action.as_str()) {
+                ("item", "read") => {
+                    let _ = db::mark_item_read(pool, id).await;
+                }
+                ("item", "unread") => {
+                    let _ = db::mark_item_unread(pool, id).await;
+                }
+                ("feed", "read") => {
+                    let _ = db::mark_feed_read(pool, id).await;
+                }
+                _ => {}
+            }
+        }
+    }
 
     Json(response)
 }
