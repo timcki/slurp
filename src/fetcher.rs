@@ -3,8 +3,16 @@ use base64::Engine;
 use sqlx::SqlitePool;
 use std::time::Duration;
 use tracing::{info, warn};
+use url::Url;
 
 use crate::db;
+
+fn resolve_url(base: &str, url: &str) -> Option<String> {
+    Url::parse(url)
+        .or_else(|_| Url::parse(base).and_then(|b| b.join(url)))
+        .ok()
+        .map(|u| u.to_string())
+}
 
 pub async fn run(pool: SqlitePool, interval_minutes: u64) {
     let mut interval = tokio::time::interval(Duration::from_secs(interval_minutes * 60));
@@ -46,7 +54,9 @@ async fn fetch_feed(
     let title = parsed.title.map(|t| t.content).unwrap_or_default();
     let site_url = parsed
         .links
-        .first()
+        .iter()
+        .find(|l| l.rel.as_deref() == Some("alternate"))
+        .or_else(|| parsed.links.first())
         .map(|l| l.href.clone())
         .unwrap_or_default();
 
@@ -68,12 +78,14 @@ async fn fetch_feed(
             });
 
         if let Some(url) = icon_url {
-            match fetch_favicon(client, &url).await {
-                Ok(data) => {
-                    let favicon_id = db::insert_favicon(pool, &data).await?;
-                    db::set_feed_favicon(pool, feed.id, favicon_id).await?;
+            if let Some(resolved) = resolve_url(&feed.url, &url) {
+                match fetch_favicon(client, &resolved).await {
+                    Ok(data) => {
+                        let favicon_id = db::insert_favicon(pool, &data).await?;
+                        db::set_feed_favicon(pool, feed.id, favicon_id).await?;
+                    }
+                    Err(e) => warn!(feed_id = feed.id, "favicon fetch failed: {e:#}"),
                 }
-                Err(e) => warn!(feed_id = feed.id, "favicon fetch failed: {e:#}"),
             }
         }
     }

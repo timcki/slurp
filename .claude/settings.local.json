@@ -11,7 +11,10 @@
       "Bash(rustc:*)",
       "Bash(cargo:*)",
       "WebFetch(domain:github.com)",
-      "Bash(./target/debug/slurp auth:*)"
+      "Bash(./target/debug/slurp auth:*)",
+      "WebFetch(domain:feedafever.com)",
+      "Bash(jj diff:*)",
+      "Bash(jj log:*)"
     ]
   }
 }
