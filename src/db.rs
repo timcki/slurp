@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use std::str::FromStr;
 
 use crate::config::Config;
@@ -87,94 +87,78 @@ pub async fn sync_config(pool: &SqlitePool, config: &Config) -> Result<()> {
 
 // -- Fever API query types --
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
 pub struct Group {
     pub id: i64,
+    #[sqlx(rename = "name")]
     pub title: String,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
 pub struct FeedGroup {
     pub group_id: i64,
     pub feed_ids: String,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
 pub struct Feed {
     pub id: i64,
     pub favicon_id: i64,
     pub title: String,
     pub url: String,
     pub site_url: String,
+    #[sqlx(skip)]
     pub is_spark: i32,
+    #[sqlx(rename = "last_fetched_at")]
     pub last_updated_on_time: i64,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
 pub struct Item {
     pub id: i64,
     pub feed_id: i64,
     pub title: String,
     pub author: String,
+    #[sqlx(rename = "content")]
     pub html: String,
     pub url: String,
+    #[sqlx(skip)]
     pub is_saved: i32,
     pub is_read: i32,
+    #[sqlx(rename = "ts")]
     pub created_on_time: i64,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
 pub struct Favicon {
     pub id: i64,
     pub data: String,
 }
 
 pub async fn get_groups(pool: &SqlitePool) -> Result<Vec<Group>> {
-    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM groups")
+    let groups = sqlx::query_as::<_, Group>("SELECT id, name FROM groups")
         .fetch_all(pool)
         .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, name)| Group { id, title: name })
-        .collect())
+    Ok(groups)
 }
 
 pub async fn get_feeds_groups(pool: &SqlitePool) -> Result<Vec<FeedGroup>> {
-    let rows = sqlx::query(
+    let feed_groups = sqlx::query_as::<_, FeedGroup>(
         "SELECT group_id, GROUP_CONCAT(id) as feed_ids FROM feeds GROUP BY group_id",
     )
     .fetch_all(pool)
     .await?;
-
-    Ok(rows
-        .iter()
-        .map(|row| FeedGroup {
-            group_id: row.get("group_id"),
-            feed_ids: row.get::<String, _>("feed_ids"),
-        })
-        .collect())
+    Ok(feed_groups)
 }
 
 pub async fn get_feeds(pool: &SqlitePool) -> Result<Vec<Feed>> {
-    let rows = sqlx::query(
+    let feeds = sqlx::query_as::<_, Feed>(
         "SELECT id, COALESCE(favicon_id, 0) as favicon_id, title, url, site_url, \
          COALESCE(last_fetched_at, 0) as last_fetched_at FROM feeds",
     )
     .fetch_all(pool)
     .await?;
-
-    Ok(rows
-        .iter()
-        .map(|row| Feed {
-            id: row.get("id"),
-            favicon_id: row.get("favicon_id"),
-            title: row.get("title"),
-            url: row.get("url"),
-            site_url: row.get("site_url"),
-            is_spark: 0,
-            last_updated_on_time: row.get("last_fetched_at"),
-        })
-        .collect())
+    Ok(feeds)
 }
 
 pub async fn get_items(
@@ -183,7 +167,7 @@ pub async fn get_items(
     max_id: Option<i64>,
     with_ids: Option<&[i64]>,
 ) -> Result<Vec<Item>> {
-    let rows = if let Some(ids) = with_ids {
+    let items = if let Some(ids) = with_ids {
         let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
         let sql = format!(
             "SELECT id, feed_id, title, author, content, url, is_read, \
@@ -191,13 +175,13 @@ pub async fn get_items(
              FROM items WHERE id IN ({}) ORDER BY id DESC",
             placeholders.join(",")
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query_as::<_, Item>(&sql);
         for id in ids {
             query = query.bind(id);
         }
         query.fetch_all(pool).await?
     } else if let Some(since) = since_id {
-        sqlx::query(
+        sqlx::query_as::<_, Item>(
             "SELECT id, feed_id, title, author, content, url, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items WHERE id > ? ORDER BY id ASC LIMIT 50",
@@ -206,7 +190,7 @@ pub async fn get_items(
         .fetch_all(pool)
         .await?
     } else if let Some(max) = max_id {
-        sqlx::query(
+        sqlx::query_as::<_, Item>(
             "SELECT id, feed_id, title, author, content, url, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items WHERE id < ? ORDER BY id DESC LIMIT 50",
@@ -215,7 +199,7 @@ pub async fn get_items(
         .fetch_all(pool)
         .await?
     } else {
-        sqlx::query(
+        sqlx::query_as::<_, Item>(
             "SELECT id, feed_id, title, author, content, url, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items ORDER BY id DESC LIMIT 50",
@@ -223,21 +207,7 @@ pub async fn get_items(
         .fetch_all(pool)
         .await?
     };
-
-    Ok(rows
-        .iter()
-        .map(|row| Item {
-            id: row.get("id"),
-            feed_id: row.get("feed_id"),
-            title: row.get("title"),
-            author: row.get("author"),
-            html: row.get("content"),
-            url: row.get("url"),
-            is_saved: 0,
-            is_read: row.get("is_read"),
-            created_on_time: row.get("ts"),
-        })
-        .collect())
+    Ok(items)
 }
 
 pub async fn get_unread_item_ids(pool: &SqlitePool) -> Result<String> {
@@ -250,17 +220,15 @@ pub async fn get_unread_item_ids(pool: &SqlitePool) -> Result<String> {
 }
 
 pub async fn get_favicons(pool: &SqlitePool) -> Result<Vec<Favicon>> {
-    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, data FROM favicons")
+    let favicons = sqlx::query_as::<_, Favicon>("SELECT id, data FROM favicons")
         .fetch_all(pool)
         .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, data)| Favicon { id, data })
-        .collect())
+    Ok(favicons)
 }
 
 // -- Fetcher queries --
 
+#[derive(sqlx::FromRow)]
 pub struct FeedRow {
     pub id: i64,
     pub url: String,
@@ -268,18 +236,10 @@ pub struct FeedRow {
 }
 
 pub async fn get_all_feeds(pool: &SqlitePool) -> Result<Vec<FeedRow>> {
-    let rows: Vec<(i64, String, Option<i64>)> =
-        sqlx::query_as("SELECT id, url, favicon_id FROM feeds")
-            .fetch_all(pool)
-            .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, url, favicon_id)| FeedRow {
-            id,
-            url,
-            favicon_id,
-        })
-        .collect())
+    let feeds = sqlx::query_as::<_, FeedRow>("SELECT id, url, favicon_id FROM feeds")
+        .fetch_all(pool)
+        .await?;
+    Ok(feeds)
 }
 
 pub async fn upsert_feed_metadata(
