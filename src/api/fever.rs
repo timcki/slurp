@@ -77,17 +77,15 @@ pub async fn handler(
         }
     }
 
-    if params.contains_key("favicons") {
-        if let Ok(favicons) = db::get_favicons(pool).await {
+    if params.contains_key("favicons")
+        && let Ok(favicons) = db::get_favicons(pool).await {
             response["favicons"] = json!(favicons);
         }
-    }
 
-    if params.contains_key("unread_item_ids") {
-        if let Ok(ids) = db::get_unread_item_ids(pool).await {
+    if params.contains_key("unread_item_ids")
+        && let Ok(ids) = db::get_unread_item_ids(pool).await {
             response["unread_item_ids"] = json!(ids);
         }
-    }
 
     if params.contains_key("saved_item_ids") {
         response["saved_item_ids"] = json!("");
@@ -98,8 +96,8 @@ pub async fn handler(
         body_params.get("mark"),
         body_params.get("as"),
         body_params.get("id"),
-    ) {
-        if let Ok(id) = id_str.parse::<i64>() {
+    )
+        && let Ok(id) = id_str.parse::<i64>() {
             match (mark.as_str(), action.as_str()) {
                 ("item", "read") => {
                     let _ = db::mark_item_read(pool, id).await;
@@ -113,7 +111,6 @@ pub async fn handler(
                 _ => {}
             }
         }
-    }
 
     Json(response)
 }

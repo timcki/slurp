@@ -316,6 +316,7 @@ pub async fn set_feed_favicon(pool: &SqlitePool, feed_id: i64, favicon_id: i64) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_item(
     pool: &SqlitePool,
     feed_id: i64,

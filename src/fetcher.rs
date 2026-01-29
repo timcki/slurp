@@ -102,8 +102,8 @@ async fn fetch_feed(pool: &SqlitePool, client: &reqwest::Client, feed: &db::Feed
                 }
             });
 
-        if let Some(url) = icon_url {
-            if let Some(resolved) = resolve_url(&feed.url, &url) {
+        if let Some(url) = icon_url
+            && let Some(resolved) = resolve_url(&feed.url, &url) {
                 match fetch_favicon(client, &resolved).await {
                     Ok(data) => {
                         let favicon_id = db::insert_favicon(pool, &data).await?;
@@ -112,7 +112,6 @@ async fn fetch_feed(pool: &SqlitePool, client: &reqwest::Client, feed: &db::Feed
                     Err(e) => warn!(feed_id = feed.id, "favicon fetch failed: {e:#}"),
                 }
             }
-        }
     }
 
     for entry in parsed.entries {
