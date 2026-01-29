@@ -1,7 +1,10 @@
 use anyhow::Result;
 use base64::Engine;
 use sqlx::SqlitePool;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 use url::Url;
 
@@ -32,20 +35,42 @@ async fn fetch_all(pool: &SqlitePool) -> Result<()> {
         .timeout(Duration::from_secs(30))
         .build()?;
 
+    let max_concurrent: usize = std::env::var("SLURP_FETCH_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+
+    let semaphore = (max_concurrent != 0).then(|| Arc::new(Semaphore::new(max_concurrent)));
+
+    let mut join_set = JoinSet::new();
     for feed in feeds {
-        if let Err(e) = fetch_feed(pool, &client, &feed).await {
-            warn!(feed_id = feed.id, url = %feed.url, "failed to fetch: {e:#}");
+        let pool = pool.clone();
+        let client = client.clone();
+        let semaphore = semaphore.clone();
+        let permit = if let Some(sem) = semaphore {
+            Some(sem.acquire_owned().await.expect("semaphore closed"))
+        } else {
+            None
+        };
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            if let Err(e) = fetch_feed(&pool, &client, &feed).await {
+                warn!(feed_id = feed.id, url = %feed.url, "failed to fetch: {e:#}");
+            }
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        if let Err(e) = result {
+            warn!("fetch task failed to join: {e}");
         }
     }
 
     Ok(())
 }
 
-async fn fetch_feed(
-    pool: &SqlitePool,
-    client: &reqwest::Client,
-    feed: &db::FeedRow,
-) -> Result<()> {
+async fn fetch_feed(pool: &SqlitePool, client: &reqwest::Client, feed: &db::FeedRow) -> Result<()> {
     info!(feed_id = feed.id, url = %feed.url, "fetching");
 
     let response = client.get(&feed.url).send().await?.bytes().await?;
@@ -108,10 +133,7 @@ async fn fetch_feed(
             .and_then(|c| c.body)
             .or_else(|| entry.summary.map(|s| s.content))
             .unwrap_or_default();
-        let published_at = entry
-            .published
-            .or(entry.updated)
-            .map(|dt| dt.timestamp());
+        let published_at = entry.published.or(entry.updated).map(|dt| dt.timestamp());
 
         db::insert_item(
             pool,
