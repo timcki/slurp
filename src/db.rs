@@ -321,10 +321,41 @@ pub async fn mark_item_unread(pool: &SqlitePool, item_id: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn mark_feed_read(pool: &SqlitePool, feed_id: i64) -> Result<()> {
-    sqlx::query("UPDATE items SET is_read = 1 WHERE feed_id = ?")
+pub async fn mark_feed_read(pool: &SqlitePool, feed_id: i64, before: Option<i64>) -> Result<()> {
+    if let Some(ts) = before {
+        sqlx::query(
+            "UPDATE items SET is_read = 1 WHERE feed_id = ? AND COALESCE(published_at, created_at) < ?",
+        )
         .bind(feed_id)
+        .bind(ts)
         .execute(pool)
         .await?;
+    } else {
+        sqlx::query("UPDATE items SET is_read = 1 WHERE feed_id = ?")
+            .bind(feed_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn mark_group_read(pool: &SqlitePool, group_id: i64, before: Option<i64>) -> Result<()> {
+    if let Some(ts) = before {
+        sqlx::query(
+            "UPDATE items SET is_read = 1 WHERE feed_id IN (SELECT id FROM feeds WHERE group_id = ?) \
+             AND COALESCE(published_at, created_at) < ?",
+        )
+        .bind(group_id)
+        .bind(ts)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE items SET is_read = 1 WHERE feed_id IN (SELECT id FROM feeds WHERE group_id = ?)",
+        )
+        .bind(group_id)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }

@@ -98,6 +98,9 @@ pub async fn handler(
         body_params.get("id"),
     )
         && let Ok(id) = id_str.parse::<i64>() {
+            let before: Option<i64> = body_params.get("before").and_then(|v| v.parse().ok());
+            debug!(?mark, ?action, id, ?before, "fever mark operation");
+            
             match (mark.as_str(), action.as_str()) {
                 ("item", "read") => {
                     let _ = db::mark_item_read(pool, id).await;
@@ -106,7 +109,10 @@ pub async fn handler(
                     let _ = db::mark_item_unread(pool, id).await;
                 }
                 ("feed", "read") => {
-                    let _ = db::mark_feed_read(pool, id).await;
+                    let _ = db::mark_feed_read(pool, id, before).await;
+                }
+                ("group", "read") => {
+                    let _ = db::mark_group_read(pool, id, before).await;
                 }
                 _ => {}
             }
