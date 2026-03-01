@@ -8,6 +8,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub fetcher: FetcherConfig,
+    pub pinboard: Option<PinboardConfig>,
     #[serde(default)]
     pub groups: Vec<GroupConfig>,
     #[serde(default)]
@@ -33,6 +34,11 @@ pub struct FetcherConfig {
 #[derive(Debug, Deserialize)]
 pub struct GroupConfig {
     pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PinboardConfig {
+    pub api_token: String,
 }
 
 #[derive(Debug, Deserialize)]

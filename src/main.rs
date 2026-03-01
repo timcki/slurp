@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod db;
 mod fetcher;
+mod pinboard;
 mod server;
 
 use anyhow::Result;
@@ -56,6 +57,8 @@ async fn main() -> Result<()> {
             let state = server::AppState {
                 pool: pool.clone(),
                 api_key: config.server.api_key.clone(),
+                pinboard_token: config.pinboard.as_ref().map(|p| p.api_token.clone()),
+                http_client: reqwest::Client::new(),
             };
 
             let app = server::router(state);

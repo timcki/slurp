@@ -8,6 +8,8 @@ use crate::api;
 pub struct AppState {
     pub pool: SqlitePool,
     pub api_key: String,
+    pub pinboard_token: Option<String>,
+    pub http_client: reqwest::Client,
 }
 
 pub fn router(state: AppState) -> Router {

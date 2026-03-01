@@ -122,7 +122,6 @@ pub struct Item {
     #[sqlx(rename = "content")]
     pub html: String,
     pub url: String,
-    #[sqlx(skip)]
     pub is_saved: i32,
     pub is_read: i32,
     #[sqlx(rename = "ts")]
@@ -170,7 +169,7 @@ pub async fn get_items(
     let items = if let Some(ids) = with_ids {
         let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
         let sql = format!(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
+            "SELECT id, feed_id, title, author, content, url, is_saved, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items WHERE id IN ({}) ORDER BY id DESC",
             placeholders.join(",")
@@ -182,7 +181,7 @@ pub async fn get_items(
         query.fetch_all(pool).await?
     } else if let Some(since) = since_id {
         sqlx::query_as::<_, Item>(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
+            "SELECT id, feed_id, title, author, content, url, is_saved, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items WHERE id > ? ORDER BY id ASC LIMIT 50",
         )
@@ -191,7 +190,7 @@ pub async fn get_items(
         .await?
     } else if let Some(max) = max_id {
         sqlx::query_as::<_, Item>(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
+            "SELECT id, feed_id, title, author, content, url, is_saved, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items WHERE id < ? ORDER BY id DESC LIMIT 50",
         )
@@ -200,7 +199,7 @@ pub async fn get_items(
         .await?
     } else {
         sqlx::query_as::<_, Item>(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
+            "SELECT id, feed_id, title, author, content, url, is_saved, is_read, \
              COALESCE(published_at, created_at) as ts \
              FROM items ORDER BY id DESC LIMIT 50",
         )
@@ -213,6 +212,15 @@ pub async fn get_items(
 pub async fn get_unread_item_ids(pool: &SqlitePool) -> Result<String> {
     let rows: Vec<(i64,)> =
         sqlx::query_as("SELECT id FROM items WHERE is_read = 0 ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    let ids: Vec<String> = rows.iter().map(|(id,)| id.to_string()).collect();
+    Ok(ids.join(","))
+}
+
+pub async fn get_saved_item_ids(pool: &SqlitePool) -> Result<String> {
+    let rows: Vec<(i64,)> =
+        sqlx::query_as("SELECT id FROM items WHERE is_saved = 1 ORDER BY id")
             .fetch_all(pool)
             .await?;
     let ids: Vec<String> = rows.iter().map(|(id,)| id.to_string()).collect();
@@ -337,6 +345,31 @@ pub async fn mark_feed_read(pool: &SqlitePool, feed_id: i64, before: Option<i64>
             .await?;
     }
     Ok(())
+}
+
+pub async fn mark_item_saved(pool: &SqlitePool, item_id: i64) -> Result<()> {
+    sqlx::query("UPDATE items SET is_saved = 1 WHERE id = ?")
+        .bind(item_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn mark_item_unsaved(pool: &SqlitePool, item_id: i64) -> Result<()> {
+    sqlx::query("UPDATE items SET is_saved = 0 WHERE id = ?")
+        .bind(item_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn get_item_url_and_title(pool: &SqlitePool, item_id: i64) -> Result<Option<(String, String)>> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT url, title FROM items WHERE id = ?")
+            .bind(item_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row)
 }
 
 pub async fn mark_group_read(pool: &SqlitePool, group_id: i64, before: Option<i64>) -> Result<()> {

@@ -3,9 +3,10 @@ use axum::extract::{Query, State};
 use axum::response::Json;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::db;
+use crate::pinboard;
 use crate::server::AppState;
 
 pub async fn handler(
@@ -87,9 +88,10 @@ pub async fn handler(
             response["unread_item_ids"] = json!(ids);
         }
 
-    if params.contains_key("saved_item_ids") {
-        response["saved_item_ids"] = json!("");
-    }
+    if params.contains_key("saved_item_ids")
+        && let Ok(ids) = db::get_saved_item_ids(pool).await {
+            response["saved_item_ids"] = json!(ids);
+        }
 
     // handle mark operations from POST body
     if let (Some(mark), Some(action), Some(id_str)) = (
@@ -107,6 +109,24 @@ pub async fn handler(
                 }
                 ("item", "unread") => {
                     let _ = db::mark_item_unread(pool, id).await;
+                }
+                ("item", "saved") => {
+                    let _ = db::mark_item_saved(pool, id).await;
+                    if let Some(ref token) = state.pinboard_token {
+                        let client = state.http_client.clone();
+                        let token = token.clone();
+                        let pool = pool.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Some((url, title))) = db::get_item_url_and_title(&pool, id).await {
+                                if let Err(e) = pinboard::save(&client, &token, &url, &title).await {
+                                    warn!(item_id = id, error = %e, "failed to save to pinboard");
+                                }
+                            }
+                        });
+                    }
+                }
+                ("item", "unsaved") => {
+                    let _ = db::mark_item_unsaved(pool, id).await;
                 }
                 ("feed", "read") => {
                     let _ = db::mark_feed_read(pool, id, before).await;
