@@ -12,7 +12,7 @@
       in {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "slurp";
-          version = "0.1.0";
+          version = "0.3.0";
           src = ./.;
 
           cargoLock.lockFile = ./Cargo.lock;
@@ -21,7 +21,7 @@
           buildInputs = with pkgs; [ openssl sqlite ];
 
           meta = with pkgs.lib; {
-            description = "Headless RSS aggregator with Fever API";
+            description = "Headless RSS aggregator with Miniflux API";
             mainProgram = "slurp";
           };
         };
