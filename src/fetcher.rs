@@ -3,7 +3,7 @@ use base64::Engine;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 use url::Url;
@@ -17,16 +17,50 @@ fn resolve_url(base: &str, url: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
-pub async fn run(pool: SqlitePool, interval_minutes: u64) {
+/// Run the periodic fetch loop, also listening for manual refresh triggers.
+pub async fn run(
+    pool: SqlitePool,
+    interval_minutes: u64,
+    mut trigger_rx: broadcast::Receiver<Option<i64>>,
+) {
     let mut interval = tokio::time::interval(Duration::from_secs(interval_minutes * 60));
 
     loop {
-        interval.tick().await;
-        info!("starting feed fetch cycle");
-        if let Err(e) = fetch_all(&pool).await {
-            warn!("feed fetch cycle failed: {e:#}");
+        tokio::select! {
+            _ = interval.tick() => {
+                info!("starting periodic feed fetch cycle");
+                if let Err(e) = fetch_all(&pool).await {
+                    warn!("periodic feed fetch cycle failed: {e:#}");
+                }
+            }
+            Ok(trigger) = trigger_rx.recv() => {
+                match trigger {
+                    Some(feed_id) => {
+                        info!(feed_id, "manual refresh triggered for single feed");
+                        if let Err(e) = fetch_single(&pool, feed_id).await {
+                            warn!(feed_id, "manual feed refresh failed: {e:#}");
+                        }
+                    }
+                    None => {
+                        info!("manual refresh triggered for all feeds");
+                        if let Err(e) = fetch_all(&pool).await {
+                            warn!("manual feed fetch cycle failed: {e:#}");
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+async fn fetch_single(pool: &SqlitePool, feed_id: i64) -> Result<()> {
+    let feed = db::get_single_feed_for_fetch(pool, feed_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("feed {feed_id} not found"))?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    fetch_feed(pool, &client, &feed).await
 }
 
 async fn fetch_all(pool: &SqlitePool) -> Result<()> {
@@ -70,7 +104,11 @@ async fn fetch_all(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_feed(pool: &SqlitePool, client: &reqwest::Client, feed: &db::FeedRow) -> Result<()> {
+async fn fetch_feed(
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+    feed: &db::FetcherFeed,
+) -> Result<()> {
     info!(feed_id = feed.id, url = %feed.url, "fetching");
 
     let response = client.get(&feed.url).send().await?.bytes().await?;
@@ -103,15 +141,16 @@ async fn fetch_feed(pool: &SqlitePool, client: &reqwest::Client, feed: &db::Feed
             });
 
         if let Some(url) = icon_url
-            && let Some(resolved) = resolve_url(&feed.url, &url) {
-                match fetch_favicon(client, &resolved).await {
-                    Ok(data) => {
-                        let favicon_id = db::insert_favicon(pool, &data).await?;
-                        db::set_feed_favicon(pool, feed.id, favicon_id).await?;
-                    }
-                    Err(e) => warn!(feed_id = feed.id, "favicon fetch failed: {e:#}"),
+            && let Some(resolved) = resolve_url(&feed.url, &url)
+        {
+            match fetch_favicon(client, &resolved).await {
+                Ok(data) => {
+                    let favicon_id = db::insert_favicon(pool, &data).await?;
+                    db::set_feed_favicon(pool, feed.id, favicon_id).await?;
                 }
+                Err(e) => warn!(feed_id = feed.id, "favicon fetch failed: {e:#}"),
             }
+        }
     }
 
     for entry in parsed.entries {

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use crate::config::Config;
@@ -25,24 +26,27 @@ pub async fn init_pool(db_path: &str) -> Result<SqlitePool> {
     Ok(pool)
 }
 
-pub async fn sync_config(pool: &SqlitePool, config: &Config) -> Result<()> {
-    let config_group_names: Vec<&str> = config.groups.iter().map(|g| g.name.as_str()).collect();
-
-    // remove groups not in config (CASCADE deletes their feeds and items)
-    let existing_groups: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM groups")
-        .fetch_all(pool)
-        .await?;
-
-    for (id, name) in &existing_groups {
-        if !config_group_names.contains(&name.as_str()) {
-            sqlx::query("DELETE FROM groups WHERE id = ?")
-                .bind(id)
-                .execute(pool)
-                .await?;
-        }
+/// One-time legacy bootstrap: if the DB has zero categories/feeds and the config
+/// contains legacy [[groups]]/[[feeds]] sections, import them. Never deletes.
+pub async fn bootstrap_from_legacy_config_if_empty(pool: &SqlitePool, config: &Config) -> Result<()> {
+    if config.groups.is_empty() && config.feeds.is_empty() {
+        return Ok(());
     }
 
-    // insert missing groups
+    let (group_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM groups")
+        .fetch_one(pool)
+        .await?;
+    let (feed_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM feeds")
+        .fetch_one(pool)
+        .await?;
+
+    if group_count > 0 || feed_count > 0 {
+        tracing::info!("DB already has data, skipping legacy config bootstrap");
+        return Ok(());
+    }
+
+    tracing::info!("DB empty, bootstrapping from legacy config sections");
+
     for group in &config.groups {
         sqlx::query("INSERT OR IGNORE INTO groups (name) VALUES (?)")
             .bind(&group.name)
@@ -50,196 +54,537 @@ pub async fn sync_config(pool: &SqlitePool, config: &Config) -> Result<()> {
             .await?;
     }
 
-    // remove feeds not in config
-    let config_feed_urls: Vec<&str> = config.feeds.iter().map(|f| f.url.as_str()).collect();
-
-    let existing_feeds: Vec<(i64, String)> = sqlx::query_as("SELECT id, url FROM feeds")
-        .fetch_all(pool)
-        .await?;
-
-    for (id, url) in &existing_feeds {
-        if !config_feed_urls.contains(&url.as_str()) {
-            sqlx::query("DELETE FROM feeds WHERE id = ?")
-                .bind(id)
-                .execute(pool)
-                .await?;
-        }
-    }
-
-    // insert missing feeds, updating group_id if feed already exists
     for feed in &config.feeds {
         let group_id: (i64,) = sqlx::query_as("SELECT id FROM groups WHERE name = ?")
             .bind(&feed.group)
             .fetch_one(pool)
             .await?;
 
-        sqlx::query(
-            "INSERT INTO feeds (url, group_id) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET group_id = excluded.group_id",
-        )
-        .bind(&feed.url)
-        .bind(group_id.0)
-        .execute(pool)
-        .await?;
+        sqlx::query("INSERT OR IGNORE INTO feeds (url, group_id) VALUES (?, ?)")
+            .bind(&feed.url)
+            .bind(group_id.0)
+            .execute(pool)
+            .await?;
     }
 
     Ok(())
 }
 
-// -- Fever API query types --
+// ---------------------------------------------------------------------------
+// Categories (groups table)
+// ---------------------------------------------------------------------------
 
-#[derive(Debug, serde::Serialize, sqlx::FromRow)]
-pub struct Group {
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct Category {
     pub id: i64,
     #[sqlx(rename = "name")]
     pub title: String,
 }
 
-#[derive(Debug, serde::Serialize, sqlx::FromRow)]
-pub struct FeedGroup {
-    pub group_id: i64,
-    pub feed_ids: String,
-}
-
-#[derive(Debug, serde::Serialize, sqlx::FromRow)]
-pub struct Feed {
+#[derive(Debug, serde::Serialize)]
+pub struct CategoryWithCounts {
     pub id: i64,
-    pub favicon_id: i64,
     pub title: String,
-    pub url: String,
-    pub site_url: String,
-    #[sqlx(skip)]
-    pub is_spark: i32,
-    #[sqlx(rename = "last_fetched_at")]
-    pub last_updated_on_time: i64,
+    pub feed_count: i64,
+    pub total_unread: i64,
 }
 
-#[derive(Debug, serde::Serialize, sqlx::FromRow)]
-pub struct Item {
+pub async fn get_categories(pool: &SqlitePool) -> Result<Vec<Category>> {
+    let rows = sqlx::query_as::<_, Category>("SELECT id, name FROM groups ORDER BY name")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+pub async fn get_categories_with_counts(pool: &SqlitePool) -> Result<Vec<CategoryWithCounts>> {
+    let rows: Vec<(i64, String, i64, i64)> = sqlx::query_as(
+        "SELECT g.id, g.name, \
+         (SELECT COUNT(*) FROM feeds WHERE group_id = g.id) AS feed_count, \
+         (SELECT COUNT(*) FROM items i JOIN feeds f ON i.feed_id = f.id WHERE f.group_id = g.id AND i.is_read = 0) AS total_unread \
+         FROM groups g ORDER BY g.name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, title, feed_count, total_unread)| CategoryWithCounts {
+            id,
+            title,
+            feed_count,
+            total_unread,
+        })
+        .collect())
+}
+
+pub async fn get_category(pool: &SqlitePool, id: i64) -> Result<Option<Category>> {
+    let row = sqlx::query_as::<_, Category>("SELECT id, name FROM groups WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
+}
+
+pub async fn create_category(pool: &SqlitePool, title: &str) -> Result<Category> {
+    let result = sqlx::query("INSERT INTO groups (name) VALUES (?)")
+        .bind(title)
+        .execute(pool)
+        .await?;
+    Ok(Category {
+        id: result.last_insert_rowid(),
+        title: title.to_string(),
+    })
+}
+
+pub async fn update_category(pool: &SqlitePool, id: i64, title: &str) -> Result<bool> {
+    let result = sqlx::query("UPDATE groups SET name = ? WHERE id = ?")
+        .bind(title)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn delete_category(pool: &SqlitePool, id: i64) -> Result<bool> {
+    let result = sqlx::query("DELETE FROM groups WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn mark_all_category_entries_read(pool: &SqlitePool, category_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE items SET is_read = 1, changed_at = unixepoch() \
+         WHERE is_read = 0 AND feed_id IN (SELECT id FROM feeds WHERE group_id = ?)",
+    )
+    .bind(category_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Feeds
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FeedRow {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub site_url: String,
+    pub favicon_id: Option<i64>,
+    pub group_id: i64,
+    pub last_fetched_at: Option<i64>,
+}
+
+/// Full feed info for API responses.
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct FeedWithCategory {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub site_url: String,
+    pub favicon_id: Option<i64>,
+    pub group_id: i64,
+    pub last_fetched_at: Option<i64>,
+    pub category_id: i64,
+    pub category_title: String,
+}
+
+pub async fn get_feeds_with_categories(pool: &SqlitePool) -> Result<Vec<FeedWithCategory>> {
+    let rows = sqlx::query_as::<_, FeedWithCategory>(
+        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, \
+         g.id AS category_id, g.name AS category_title \
+         FROM feeds f JOIN groups g ON f.group_id = g.id ORDER BY f.title",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_feed_with_category(pool: &SqlitePool, id: i64) -> Result<Option<FeedWithCategory>> {
+    let row = sqlx::query_as::<_, FeedWithCategory>(
+        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, \
+         g.id AS category_id, g.name AS category_title \
+         FROM feeds f JOIN groups g ON f.group_id = g.id WHERE f.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_category_feeds(pool: &SqlitePool, category_id: i64) -> Result<Vec<FeedWithCategory>> {
+    let rows = sqlx::query_as::<_, FeedWithCategory>(
+        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, \
+         g.id AS category_id, g.name AS category_title \
+         FROM feeds f JOIN groups g ON f.group_id = g.id WHERE f.group_id = ? ORDER BY f.title",
+    )
+    .bind(category_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn create_feed(pool: &SqlitePool, feed_url: &str, category_id: i64) -> Result<i64> {
+    let result = sqlx::query("INSERT INTO feeds (url, group_id) VALUES (?, ?)")
+        .bind(feed_url)
+        .bind(category_id)
+        .execute(pool)
+        .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub async fn update_feed(
+    pool: &SqlitePool,
+    id: i64,
+    title: Option<&str>,
+    feed_url: Option<&str>,
+    site_url: Option<&str>,
+    category_id: Option<i64>,
+) -> Result<bool> {
+    // Build SET clauses dynamically
+    let mut sets = Vec::new();
+    if title.is_some() {
+        sets.push("title = ?");
+    }
+    if feed_url.is_some() {
+        sets.push("url = ?");
+    }
+    if site_url.is_some() {
+        sets.push("site_url = ?");
+    }
+    if category_id.is_some() {
+        sets.push("group_id = ?");
+    }
+    if sets.is_empty() {
+        return Ok(false);
+    }
+    let sql = format!("UPDATE feeds SET {} WHERE id = ?", sets.join(", "));
+    let mut query = sqlx::query(&sql);
+    if let Some(v) = title {
+        query = query.bind(v);
+    }
+    if let Some(v) = feed_url {
+        query = query.bind(v);
+    }
+    if let Some(v) = site_url {
+        query = query.bind(v);
+    }
+    if let Some(v) = category_id {
+        query = query.bind(v);
+    }
+    query = query.bind(id);
+    let result = query.execute(pool).await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn delete_feed(pool: &SqlitePool, id: i64) -> Result<bool> {
+    let result = sqlx::query("DELETE FROM feeds WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn mark_all_feed_entries_read(pool: &SqlitePool, feed_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE items SET is_read = 1, changed_at = unixepoch() WHERE is_read = 0 AND feed_id = ?",
+    )
+    .bind(feed_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_feed_counters(pool: &SqlitePool) -> Result<(HashMap<i64, i64>, HashMap<i64, i64>)> {
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT f.id, \
+         COALESCE(SUM(CASE WHEN i.is_read = 1 THEN 1 ELSE 0 END), 0), \
+         COALESCE(SUM(CASE WHEN i.is_read = 0 THEN 1 ELSE 0 END), 0) \
+         FROM feeds f LEFT JOIN items i ON i.feed_id = f.id GROUP BY f.id",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut reads = HashMap::new();
+    let mut unreads = HashMap::new();
+    for (feed_id, read_count, unread_count) in rows {
+        reads.insert(feed_id, read_count);
+        unreads.insert(feed_id, unread_count);
+    }
+    Ok((reads, unreads))
+}
+
+// ---------------------------------------------------------------------------
+// Entries (items table)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EntryRow {
     pub id: i64,
     pub feed_id: i64,
     pub title: String,
     pub author: String,
-    #[sqlx(rename = "content")]
-    pub html: String,
+    pub content: String,
     pub url: String,
-    #[sqlx(skip)]
-    pub is_saved: i32,
     pub is_read: i32,
-    #[sqlx(rename = "ts")]
-    pub created_on_time: i64,
+    pub is_starred: i32,
+    pub published_at: Option<i64>,
+    pub created_at: i64,
+    pub changed_at: i64,
+    // join fields
+    pub feed_title: String,
+    pub feed_url: String,
+    pub feed_site_url: String,
+    pub category_id: i64,
+    pub category_title: String,
 }
 
-#[derive(Debug, serde::Serialize, sqlx::FromRow)]
-pub struct Favicon {
+/// Filter/pagination parameters for entry queries.
+#[derive(Debug, Default)]
+pub struct EntryFilter {
+    pub status: Option<String>,       // "read", "unread", "removed"
+    pub feed_id: Option<i64>,
+    pub category_id: Option<i64>,
+    pub starred: Option<bool>,
+    pub search: Option<String>,
+    pub after: Option<i64>,            // unix timestamp (changed_at)
+    pub after_entry_id: Option<i64>,
+    pub before: Option<i64>,           // unix timestamp (changed_at)
+    pub before_entry_id: Option<i64>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub order: Option<String>,         // "id", "status", "published_at", "created_at", "category_title", "category_id"
+    pub direction: Option<String>,     // "asc", "desc"
+}
+
+pub async fn get_entry(pool: &SqlitePool, id: i64) -> Result<Option<EntryRow>> {
+    let row = sqlx::query_as::<_, EntryRow>(
+        "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.is_read, i.is_starred, \
+         i.published_at, i.created_at, i.changed_at, \
+         f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
+         g.id AS category_id, g.name AS category_title \
+         FROM items i \
+         JOIN feeds f ON i.feed_id = f.id \
+         JOIN groups g ON f.group_id = g.id \
+         WHERE i.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_entries_filtered(pool: &SqlitePool, filter: &EntryFilter) -> Result<(i64, Vec<EntryRow>)> {
+    let base_from = "FROM items i \
+         JOIN feeds f ON i.feed_id = f.id \
+         JOIN groups g ON f.group_id = g.id";
+
+    let mut where_parts: Vec<String> = Vec::new();
+
+    if let Some(ref status) = filter.status {
+        match status.as_str() {
+            "read" => where_parts.push("i.is_read = 1".to_string()),
+            "unread" => where_parts.push("i.is_read = 0".to_string()),
+            _ => {} // "removed" not supported, ignore
+        }
+    }
+    if let Some(feed_id) = filter.feed_id {
+        where_parts.push(format!("i.feed_id = {feed_id}"));
+    }
+    if let Some(category_id) = filter.category_id {
+        where_parts.push(format!("f.group_id = {category_id}"));
+    }
+    if let Some(starred) = filter.starred {
+        where_parts.push(format!("i.is_starred = {}", if starred { 1 } else { 0 }));
+    }
+    if let Some(after) = filter.after {
+        where_parts.push(format!("i.changed_at > {after}"));
+    }
+    if let Some(id) = filter.after_entry_id {
+        where_parts.push(format!("i.id > {id}"));
+    }
+    if let Some(before) = filter.before {
+        where_parts.push(format!("i.changed_at < {before}"));
+    }
+    if let Some(id) = filter.before_entry_id {
+        where_parts.push(format!("i.id < {id}"));
+    }
+
+    let where_clause = if where_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", where_parts.join(" AND "))
+    };
+
+    // Count query
+    let count_sql = format!("SELECT COUNT(*) {base_from}{where_clause}");
+    let total: (i64,) = if let Some(ref search) = filter.search {
+        let search_clause = if where_clause.is_empty() {
+            " WHERE (i.title LIKE '%' || ? || '%' OR i.content LIKE '%' || ? || '%')"
+        } else {
+            " AND (i.title LIKE '%' || ? || '%' OR i.content LIKE '%' || ? || '%')"
+        };
+        let sql = format!("SELECT COUNT(*) {base_from}{where_clause}{search_clause}");
+        sqlx::query_as(&sql)
+            .bind(search)
+            .bind(search)
+            .fetch_one(pool)
+            .await?
+    } else {
+        sqlx::query_as(&count_sql).fetch_one(pool).await?
+    };
+
+    // Order
+    let order_col = match filter.order.as_deref() {
+        Some("status") => "i.is_read",
+        Some("published_at") => "COALESCE(i.published_at, i.created_at)",
+        Some("created_at") => "i.created_at",
+        Some("category_title") => "category_title",
+        Some("category_id") => "g.id",
+        _ => "i.id",
+    };
+    let direction = match filter.direction.as_deref() {
+        Some("asc") => "ASC",
+        _ => "DESC",
+    };
+
+    let limit = filter.limit.unwrap_or(100).min(500).max(1);
+    let offset = filter.offset.unwrap_or(0).max(0);
+
+    let select = "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.is_read, i.is_starred, \
+         i.published_at, i.created_at, i.changed_at, \
+         f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
+         g.id AS category_id, g.name AS category_title";
+
+    let entries_sql = if let Some(ref _search) = filter.search {
+        let search_clause = if where_clause.is_empty() {
+            " WHERE (i.title LIKE '%' || ? || '%' OR i.content LIKE '%' || ? || '%')"
+        } else {
+            " AND (i.title LIKE '%' || ? || '%' OR i.content LIKE '%' || ? || '%')"
+        };
+        format!(
+            "{select} {base_from}{where_clause}{search_clause} ORDER BY {order_col} {direction} LIMIT {limit} OFFSET {offset}"
+        )
+    } else {
+        format!(
+            "{select} {base_from}{where_clause} ORDER BY {order_col} {direction} LIMIT {limit} OFFSET {offset}"
+        )
+    };
+
+    let entries: Vec<EntryRow> = if let Some(ref search) = filter.search {
+        sqlx::query_as::<_, EntryRow>(&entries_sql)
+            .bind(search)
+            .bind(search)
+            .fetch_all(pool)
+            .await?
+    } else {
+        sqlx::query_as::<_, EntryRow>(&entries_sql)
+            .fetch_all(pool)
+            .await?
+    };
+
+    Ok((total.0, entries))
+}
+
+pub async fn update_entries_status(pool: &SqlitePool, entry_ids: &[i64], status: &str) -> Result<()> {
+    if entry_ids.is_empty() {
+        return Ok(());
+    }
+    let is_read = match status {
+        "read" => 1,
+        "unread" => 0,
+        _ => return Ok(()),
+    };
+    let placeholders: Vec<String> = entry_ids.iter().map(|_| "?".to_string()).collect();
+    let sql = format!(
+        "UPDATE items SET is_read = {is_read}, changed_at = unixepoch() WHERE id IN ({})",
+        placeholders.join(",")
+    );
+    let mut query = sqlx::query(&sql);
+    for id in entry_ids {
+        query = query.bind(id);
+    }
+    query.execute(pool).await?;
+    Ok(())
+}
+
+pub async fn toggle_entry_starred(pool: &SqlitePool, id: i64) -> Result<bool> {
+    // Returns the new starred state
+    let result = sqlx::query(
+        "UPDATE items SET is_starred = 1 - is_starred, changed_at = unixepoch() WHERE id = ?",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    // Fetch new state
+    let row: Option<(i32,)> = sqlx::query_as("SELECT is_starred FROM items WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.0 == 1).unwrap_or(false))
+}
+
+// ---------------------------------------------------------------------------
+// Icons (favicons table)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct IconRow {
     pub id: i64,
     pub data: String,
 }
 
-pub async fn get_groups(pool: &SqlitePool) -> Result<Vec<Group>> {
-    let groups = sqlx::query_as::<_, Group>("SELECT id, name FROM groups")
-        .fetch_all(pool)
+pub async fn get_icon_by_id(pool: &SqlitePool, id: i64) -> Result<Option<IconRow>> {
+    let row = sqlx::query_as::<_, IconRow>("SELECT id, data FROM favicons WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
         .await?;
-    Ok(groups)
+    Ok(row)
 }
 
-pub async fn get_feeds_groups(pool: &SqlitePool) -> Result<Vec<FeedGroup>> {
-    let feed_groups = sqlx::query_as::<_, FeedGroup>(
-        "SELECT group_id, GROUP_CONCAT(id) as feed_ids FROM feeds GROUP BY group_id",
+pub async fn get_icon_by_feed_id(pool: &SqlitePool, feed_id: i64) -> Result<Option<IconRow>> {
+    let row = sqlx::query_as::<_, IconRow>(
+        "SELECT fav.id, fav.data FROM favicons fav \
+         JOIN feeds f ON f.favicon_id = fav.id WHERE f.id = ?",
     )
-    .fetch_all(pool)
+    .bind(feed_id)
+    .fetch_optional(pool)
     .await?;
-    Ok(feed_groups)
+    Ok(row)
 }
 
-pub async fn get_feeds(pool: &SqlitePool) -> Result<Vec<Feed>> {
-    let feeds = sqlx::query_as::<_, Feed>(
-        "SELECT id, COALESCE(favicon_id, 0) as favicon_id, title, url, site_url, \
-         COALESCE(last_fetched_at, 0) as last_fetched_at FROM feeds",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(feeds)
-}
-
-pub async fn get_items(
-    pool: &SqlitePool,
-    since_id: Option<i64>,
-    max_id: Option<i64>,
-    with_ids: Option<&[i64]>,
-) -> Result<Vec<Item>> {
-    let items = if let Some(ids) = with_ids {
-        let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
-        let sql = format!(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
-             COALESCE(published_at, created_at) as ts \
-             FROM items WHERE id IN ({}) ORDER BY id DESC",
-            placeholders.join(",")
-        );
-        let mut query = sqlx::query_as::<_, Item>(&sql);
-        for id in ids {
-            query = query.bind(id);
-        }
-        query.fetch_all(pool).await?
-    } else if let Some(since) = since_id {
-        sqlx::query_as::<_, Item>(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
-             COALESCE(published_at, created_at) as ts \
-             FROM items WHERE id > ? ORDER BY id ASC LIMIT 50",
-        )
-        .bind(since)
-        .fetch_all(pool)
-        .await?
-    } else if let Some(max) = max_id {
-        sqlx::query_as::<_, Item>(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
-             COALESCE(published_at, created_at) as ts \
-             FROM items WHERE id < ? ORDER BY id DESC LIMIT 50",
-        )
-        .bind(max)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query_as::<_, Item>(
-            "SELECT id, feed_id, title, author, content, url, is_read, \
-             COALESCE(published_at, created_at) as ts \
-             FROM items ORDER BY id DESC LIMIT 50",
-        )
-        .fetch_all(pool)
-        .await?
-    };
-    Ok(items)
-}
-
-pub async fn get_unread_item_ids(pool: &SqlitePool) -> Result<String> {
-    let rows: Vec<(i64,)> =
-        sqlx::query_as("SELECT id FROM items WHERE is_read = 0 ORDER BY id")
-            .fetch_all(pool)
-            .await?;
-    let ids: Vec<String> = rows.iter().map(|(id,)| id.to_string()).collect();
-    Ok(ids.join(","))
-}
-
-pub async fn get_favicons(pool: &SqlitePool) -> Result<Vec<Favicon>> {
-    let favicons = sqlx::query_as::<_, Favicon>("SELECT id, data FROM favicons")
-        .fetch_all(pool)
-        .await?;
-    Ok(favicons)
-}
-
-// -- Fetcher queries --
+// ---------------------------------------------------------------------------
+// Fetcher queries (kept from original)
+// ---------------------------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-pub struct FeedRow {
+pub struct FetcherFeed {
     pub id: i64,
     pub url: String,
     pub favicon_id: Option<i64>,
 }
 
-pub async fn get_all_feeds(pool: &SqlitePool) -> Result<Vec<FeedRow>> {
-    let feeds = sqlx::query_as::<_, FeedRow>("SELECT id, url, favicon_id FROM feeds")
+pub async fn get_all_feeds(pool: &SqlitePool) -> Result<Vec<FetcherFeed>> {
+    let feeds = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id FROM feeds")
         .fetch_all(pool)
         .await?;
     Ok(feeds)
+}
+
+pub async fn get_single_feed_for_fetch(pool: &SqlitePool, feed_id: i64) -> Result<Option<FetcherFeed>> {
+    let feed = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id FROM feeds WHERE id = ?")
+        .bind(feed_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(feed)
 }
 
 pub async fn upsert_feed_metadata(
@@ -303,59 +648,36 @@ pub async fn insert_item(
     Ok(())
 }
 
-// -- Read status operations --
+// ---------------------------------------------------------------------------
+// OPML export
+// ---------------------------------------------------------------------------
 
-pub async fn mark_item_read(pool: &SqlitePool, item_id: i64) -> Result<()> {
-    sqlx::query("UPDATE items SET is_read = 1 WHERE id = ?")
-        .bind(item_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+#[derive(Debug, sqlx::FromRow)]
+pub struct FeedExportRow {
+    pub feed_title: String,
+    pub feed_url: String,
+    pub site_url: String,
+    pub category_name: String,
 }
 
-pub async fn mark_item_unread(pool: &SqlitePool, item_id: i64) -> Result<()> {
-    sqlx::query("UPDATE items SET is_read = 0 WHERE id = ?")
-        .bind(item_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+pub async fn get_feeds_for_export(pool: &SqlitePool) -> Result<Vec<FeedExportRow>> {
+    let rows = sqlx::query_as::<_, FeedExportRow>(
+        "SELECT f.title AS feed_title, f.url AS feed_url, f.site_url, g.name AS category_name \
+         FROM feeds f JOIN groups g ON f.group_id = g.id ORDER BY g.name, f.title",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
-pub async fn mark_feed_read(pool: &SqlitePool, feed_id: i64, before: Option<i64>) -> Result<()> {
-    if let Some(ts) = before {
-        sqlx::query(
-            "UPDATE items SET is_read = 1 WHERE feed_id = ? AND COALESCE(published_at, created_at) < ?",
-        )
-        .bind(feed_id)
-        .bind(ts)
-        .execute(pool)
-        .await?;
-    } else {
-        sqlx::query("UPDATE items SET is_read = 1 WHERE feed_id = ?")
-            .bind(feed_id)
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
+// ---------------------------------------------------------------------------
+// Feed existence check
+// ---------------------------------------------------------------------------
 
-pub async fn mark_group_read(pool: &SqlitePool, group_id: i64, before: Option<i64>) -> Result<()> {
-    if let Some(ts) = before {
-        sqlx::query(
-            "UPDATE items SET is_read = 1 WHERE feed_id IN (SELECT id FROM feeds WHERE group_id = ?) \
-             AND COALESCE(published_at, created_at) < ?",
-        )
-        .bind(group_id)
-        .bind(ts)
-        .execute(pool)
+pub async fn feed_exists(pool: &SqlitePool, id: i64) -> Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM feeds WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
         .await?;
-    } else {
-        sqlx::query(
-            "UPDATE items SET is_read = 1 WHERE feed_id IN (SELECT id FROM feeds WHERE group_id = ?)",
-        )
-        .bind(group_id)
-        .execute(pool)
-        .await?;
-    }
-    Ok(())
+    Ok(row.is_some())
 }

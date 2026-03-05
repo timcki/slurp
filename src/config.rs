@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
@@ -8,6 +7,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub fetcher: FetcherConfig,
+    /// Legacy bootstrap: only used if DB is empty on first run.
     #[serde(default)]
     pub groups: Vec<GroupConfig>,
     #[serde(default)]
@@ -17,6 +17,7 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 pub struct ServerConfig {
     pub bind: String,
+    /// Used as Miniflux API token (X-Auth-Token / Basic auth password).
     pub api_key: String,
 }
 
@@ -55,19 +56,20 @@ impl Config {
         if self.server.api_key.is_empty() {
             bail!("server.api_key must not be empty");
         }
-
-        let group_names: HashSet<&str> = self.groups.iter().map(|g| g.name.as_str()).collect();
-
-        for feed in &self.feeds {
-            if !group_names.contains(feed.group.as_str()) {
-                bail!(
-                    "feed '{}' references unknown group '{}'",
-                    feed.url,
-                    feed.group
-                );
+        // Validate legacy bootstrap references (only matters if sections present)
+        if !self.feeds.is_empty() {
+            let group_names: std::collections::HashSet<&str> =
+                self.groups.iter().map(|g| g.name.as_str()).collect();
+            for feed in &self.feeds {
+                if !group_names.contains(feed.group.as_str()) {
+                    bail!(
+                        "feed '{}' references unknown group '{}'",
+                        feed.url,
+                        feed.group
+                    );
+                }
             }
         }
-
         Ok(())
     }
 }

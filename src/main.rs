@@ -6,12 +6,10 @@ mod server;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use md5::{Digest, Md5};
 use std::path::PathBuf;
-use toml_edit::{DocumentMut, Item, Table};
 
 #[derive(Parser)]
-#[command(name = "slurp", about = "Headless RSS aggregator")]
+#[command(name = "slurp", about = "Headless RSS aggregator with Miniflux API")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -24,16 +22,9 @@ enum Command {
         #[arg(short, long, default_value = "slurp.toml")]
         config: PathBuf,
     },
-    /// Generate API key hash from email and password
-    Auth { email: String, password: String },
-    /// Add a feed to the config file
-    Add {
-        url: String,
-        group: String,
-        #[arg(short, long, default_value = "slurp.toml")]
-        config: PathBuf,
-    },
-    /// Import feeds from an OPML file
+    /// Generate a random API token
+    Token,
+    /// Import feeds from an OPML file into the database
     Import {
         opml_path: PathBuf,
         #[arg(short, long, default_value = "slurp.toml")]
@@ -51,158 +42,95 @@ async fn main() -> Result<()> {
         Command::Serve { config: path } => {
             let config = config::Config::load(&path)?;
             let pool = db::init_pool(&config.database.path).await?;
-            db::sync_config(&pool, &config).await?;
+
+            // One-time legacy bootstrap (only if DB is empty and config has groups/feeds)
+            db::bootstrap_from_legacy_config_if_empty(&pool, &config).await?;
+
+            // Set up refresh trigger channel
+            let (refresh_tx, refresh_rx) = tokio::sync::broadcast::channel::<Option<i64>>(16);
 
             let state = server::AppState {
                 pool: pool.clone(),
                 api_key: config.server.api_key.clone(),
+                refresh_trigger: Some(refresh_tx),
             };
 
             let app = server::router(state);
             let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
             tracing::info!("listening on {}", config.server.bind);
 
-            tokio::spawn(fetcher::run(pool, config.fetcher.interval_minutes));
+            tokio::spawn(fetcher::run(pool, config.fetcher.interval_minutes, refresh_rx));
 
             axum::serve(listener, app).await?;
         }
-        Command::Auth { email, password } => {
-            let input = format!("{email}:{password}");
-            let hash = format!("{:x}", Md5::digest(input.as_bytes()));
-            println!("{hash}");
-        }
-        Command::Add { url, group, config } => {
-            let content = if config.exists() {
-                std::fs::read_to_string(&config)?
-            } else {
-                // create minimal config skeleton
-                r#"[server]
-bind = "127.0.0.1:8080"
-api_key = "CHANGE_ME"
-
-[database]
-path = "slurp.db"
-
-[fetcher]
-interval_minutes = 30
-"#
-                .to_string()
-            };
-            let mut doc: DocumentMut = content.parse()?;
-
-            // ensure [[groups]] array exists and contains the group
-            if !doc.contains_key("groups") {
-                doc["groups"] = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
+        Command::Token => {
+            // Generate a random 32-byte hex token
+            use std::fmt::Write;
+            let mut buf = [0u8; 32];
+            getrandom::fill(&mut buf).expect("failed to generate random bytes");
+            let mut hex = String::with_capacity(64);
+            for byte in &buf {
+                write!(hex, "{byte:02x}").unwrap();
             }
-            let groups = doc["groups"].as_array_of_tables_mut().unwrap();
-            let group_exists = groups
-                .iter()
-                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(&group));
-            if !group_exists {
-                let mut new_group = Table::new();
-                new_group["name"] = toml_edit::value(&group);
-                groups.push(new_group);
-            }
-
-            // ensure [[feeds]] array exists and add the feed
-            if !doc.contains_key("feeds") {
-                doc["feeds"] = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
-            }
-            let feeds = doc["feeds"].as_array_of_tables_mut().unwrap();
-            let mut new_feed = Table::new();
-            new_feed["url"] = toml_edit::value(&url);
-            new_feed["group"] = toml_edit::value(&group);
-            feeds.push(new_feed);
-
-            std::fs::write(&config, doc.to_string())?;
-            println!("Added feed {} to group {}", url, group);
+            println!("{hex}");
         }
         Command::Import { opml_path, config } => {
+            let cfg = config::Config::load(&config)?;
+            let pool = db::init_pool(&cfg.database.path).await?;
+
             let opml_content = std::fs::read_to_string(&opml_path)?;
             let opml_doc = opml::OPML::from_str(&opml_content)?;
 
-            let content = if config.exists() {
-                std::fs::read_to_string(&config)?
-            } else {
-                r#"[server]
-bind = "127.0.0.1:8080"
-api_key = "CHANGE_ME"
+            let mut feed_count = 0u64;
 
-[database]
-path = "slurp.db"
+            fn process_outlines<'a>(
+                outlines: &'a [opml::Outline],
+                group_name: &'a str,
+                pool: &'a sqlx::SqlitePool,
+                feed_count: &'a mut u64,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    // Ensure category exists
+                    sqlx::query("INSERT OR IGNORE INTO groups (name) VALUES (?)")
+                        .bind(group_name)
+                        .execute(pool)
+                        .await?;
 
-[fetcher]
-interval_minutes = 30
-"#
-                .to_string()
-            };
-            let mut doc: DocumentMut = content.parse()?;
-
-            if !doc.contains_key("groups") {
-                doc["groups"] = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
-            }
-            if !doc.contains_key("feeds") {
-                doc["feeds"] = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
-            }
-
-            let mut feed_count = 0;
-            let mut groups_added = std::collections::HashSet::new();
-
-            fn process_outlines(
-                outlines: &[opml::Outline],
-                group_name: &str,
-                doc: &mut DocumentMut,
-                feed_count: &mut usize,
-                groups_added: &mut std::collections::HashSet<String>,
-            ) {
-                for outline in outlines {
-                    if let Some(ref url) = outline.xml_url {
-                        // this is a feed
-                        let groups = doc["groups"].as_array_of_tables_mut().unwrap();
-                        let group_exists = groups
-                            .iter()
-                            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(group_name));
-                        if !group_exists {
-                            let mut new_group = Table::new();
-                            new_group["name"] = toml_edit::value(group_name);
-                            groups.push(new_group);
-                            groups_added.insert(group_name.to_string());
+                    for outline in outlines {
+                        if let Some(ref url) = outline.xml_url {
+                            let group_id: (i64,) =
+                                sqlx::query_as("SELECT id FROM groups WHERE name = ?")
+                                    .bind(group_name)
+                                    .fetch_one(pool)
+                                    .await?;
+                            sqlx::query(
+                                "INSERT OR IGNORE INTO feeds (url, group_id) VALUES (?, ?)",
+                            )
+                            .bind(url)
+                            .bind(group_id.0)
+                            .execute(pool)
+                            .await?;
+                            *feed_count += 1;
+                        } else if !outline.outlines.is_empty() {
+                            let child_group = outline.text.as_str();
+                            process_outlines(&outline.outlines, child_group, pool, feed_count)
+                                .await?;
                         }
-
-                        let feeds = doc["feeds"].as_array_of_tables_mut().unwrap();
-                        let mut new_feed = Table::new();
-                        new_feed["url"] = toml_edit::value(url);
-                        new_feed["group"] = toml_edit::value(group_name);
-                        feeds.push(new_feed);
-                        *feed_count += 1;
-                    } else if !outline.outlines.is_empty() {
-                        // this is a group containing feeds
-                        let child_group = outline.text.as_str();
-                        process_outlines(
-                            &outline.outlines,
-                            child_group,
-                            doc,
-                            feed_count,
-                            groups_added,
-                        );
                     }
-                }
+                    Ok(())
+                })
             }
 
             process_outlines(
                 &opml_doc.body.outlines,
                 "Uncategorized",
-                &mut doc,
+                &pool,
                 &mut feed_count,
-                &mut groups_added,
-            );
+            )
+            .await?;
 
-            std::fs::write(&config, doc.to_string())?;
-            println!(
-                "Imported {} feeds into {} groups",
-                feed_count,
-                groups_added.len()
-            );
+            println!("Imported {feed_count} feeds into the database");
         }
     }
 

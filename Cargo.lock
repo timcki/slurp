@@ -1074,6 +1074,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "md5"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
+
+[[package]]
 name = "mediatype"
 version = "0.19.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1756,7 +1762,7 @@ checksum = "7a2ae44ef20feb57a68b23d846850f861394c2e02dc425a50098ae8c90267589"
 
 [[package]]
 name = "slurp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1764,16 +1770,17 @@ dependencies = [
  "chrono",
  "clap",
  "feed-rs",
- "md-5",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "md5",
  "opml",
  "reqwest",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sqlx",
  "tokio",
  "toml",
- "toml_edit",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "url",

@@ -1,1 +1,1 @@
-pub mod fever;
+pub mod miniflux;
