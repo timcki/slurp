@@ -340,9 +340,22 @@ pub struct EntryRow {
     pub feed_title: String,
     pub feed_url: String,
     pub feed_site_url: String,
+    // needed so the `feed` object nested inside an entry can be serialised with
+    // the exact same shape as a top-level /v1/feeds object. clients that decode
+    // both with one model break otherwise.
+    pub feed_checked_at: Option<i64>,
+    pub feed_favicon_id: Option<i64>,
     pub category_id: i64,
     pub category_title: String,
 }
+
+/// Column list shared by every EntryRow query, so the nested feed object can
+/// never drift out of sync with FeedResponse.
+const ENTRY_SELECT: &str = "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.is_read, i.is_starred, \
+     i.published_at, i.created_at, i.changed_at, \
+     f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
+     f.last_fetched_at AS feed_checked_at, f.favicon_id AS feed_favicon_id, \
+     g.id AS category_id, g.name AS category_title";
 
 /// Filter/pagination parameters for entry queries.
 #[derive(Debug, Default)]
@@ -363,19 +376,17 @@ pub struct EntryFilter {
 }
 
 pub async fn get_entry(pool: &SqlitePool, id: i64) -> Result<Option<EntryRow>> {
-    let row = sqlx::query_as::<_, EntryRow>(
-        "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.is_read, i.is_starred, \
-         i.published_at, i.created_at, i.changed_at, \
-         f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
-         g.id AS category_id, g.name AS category_title \
+    let sql = format!(
+        "{ENTRY_SELECT} \
          FROM items i \
          JOIN feeds f ON i.feed_id = f.id \
          JOIN groups g ON f.group_id = g.id \
-         WHERE i.id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+         WHERE i.id = ?"
+    );
+    let row = sqlx::query_as::<_, EntryRow>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
     Ok(row)
 }
 
@@ -456,10 +467,7 @@ pub async fn get_entries_filtered(pool: &SqlitePool, filter: &EntryFilter) -> Re
     let limit = filter.limit.unwrap_or(100).min(500).max(1);
     let offset = filter.offset.unwrap_or(0).max(0);
 
-    let select = "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.is_read, i.is_starred, \
-         i.published_at, i.created_at, i.changed_at, \
-         f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
-         g.id AS category_id, g.name AS category_title";
+    let select = ENTRY_SELECT;
 
     let entries_sql = if let Some(ref _search) = filter.search {
         let search_clause = if where_clause.is_empty() {
@@ -633,8 +641,11 @@ pub async fn insert_item(
     published_at: Option<i64>,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT OR IGNORE INTO items (feed_id, guid, title, author, url, content, published_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        // changed_at MUST be set here. the column defaults to 0, and the
+        // Miniflux `?after=` / `?before=` params filter on it, so an entry left
+        // at 0 is invisible to every incremental-sync request a client makes.
+        "INSERT OR IGNORE INTO items (feed_id, guid, title, author, url, content, published_at, changed_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())",
     )
     .bind(feed_id)
     .bind(guid)

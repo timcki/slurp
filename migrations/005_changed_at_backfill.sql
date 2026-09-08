@@ -1,0 +1,15 @@
+-- Migration 004 added items.changed_at with `NOT NULL DEFAULT 0` and backfilled
+-- the rows that existed at the time. But insert_item never listed changed_at in
+-- its column list, so every entry fetched *after* that migration landed with
+-- changed_at = 0.
+--
+-- get_entries_filtered translates the Miniflux `?after=` / `?before=` params
+-- into `i.changed_at > ?` / `i.changed_at < ?`, so any client doing incremental
+-- sync asked for "entries changed since my last sync" and got an empty set
+-- forever: the server answered 200, auth worked, nothing errored, and no new
+-- articles ever appeared. Clients that do a full re-fetch instead (ReadKit)
+-- were unaffected, which is why this only showed up on some apps.
+--
+-- insert_item is fixed to set changed_at = unixepoch(); this backfills the rows
+-- that were already written wrong.
+UPDATE items SET changed_at = created_at WHERE changed_at = 0;

@@ -625,7 +625,10 @@ pub async fn healthcheck() -> &'static str {
 }
 
 pub async fn version() -> Json<VersionResponse> {
-    Json(VersionResponse {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-    })
+    Json(VersionResponse::default())
+}
+
+/// Plain-text version, matching Miniflux's root `/version` endpoint.
+pub async fn version_text() -> String {
+    VersionResponse::default().version
 }

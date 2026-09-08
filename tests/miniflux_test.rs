@@ -599,3 +599,173 @@ async fn test_get_feed_entries() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["total"], 2);
 }
+
+// ---------------------------------------------------------------------------
+// Regression: incremental sync (?after=) must see newly fetched entries.
+//
+// insert_item used to omit changed_at, so every fetched entry landed at the
+// column default of 0. get_entries_filtered turns `?after=` into
+// `changed_at > ?`, so clients doing delta sync received an empty set forever
+// while the server happily returned 200. Clients that re-fetch everything
+// (e.g. ReadKit) never noticed; clients that sync deltas silently stopped
+// showing new articles.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_insert_item_sets_changed_at() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+
+    slurp::db::insert_item(
+        &pool,
+        1,
+        "guid-new",
+        "Fresh Article",
+        "Dana",
+        "http://example.com/new",
+        "Fresh content",
+        Some(4000),
+    )
+    .await
+    .unwrap();
+
+    let changed_at: (i64,) = sqlx::query_as("SELECT changed_at FROM items WHERE guid = 'guid-new'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    assert!(
+        changed_at.0 > 0,
+        "insert_item must stamp changed_at; got {} (entry would be invisible to ?after= sync)",
+        changed_at.0
+    );
+}
+
+#[tokio::test]
+async fn test_incremental_sync_returns_new_entries() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+
+    let before: (i64,) = sqlx::query_as("SELECT unixepoch() - 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    slurp::db::insert_item(
+        &pool,
+        1,
+        "guid-new",
+        "Fresh Article",
+        "Dana",
+        "http://example.com/new",
+        "Fresh content",
+        Some(4000),
+    )
+    .await
+    .unwrap();
+
+    let app = make_app(pool);
+    let (status, json) = get_json(&app, &format!("/v1/entries?after={}", before.0)).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json["total"], 1,
+        "a delta sync since just before the insert must return the new entry"
+    );
+    assert_eq!(json["entries"][0]["title"], "Fresh Article");
+}
+
+// ---------------------------------------------------------------------------
+// Regression: response shapes must match the Miniflux contract.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_never_fetched_feed_has_parseable_checked_at() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    let app = make_app(pool);
+
+    let (status, json) = get_json(&app, "/v1/feeds").await;
+    assert_eq!(status, StatusCode::OK);
+
+    for feed in json.as_array().unwrap() {
+        let checked_at = feed["checked_at"].as_str().unwrap();
+        assert!(
+            !checked_at.is_empty(),
+            "checked_at must never be an empty string: strict date decoders throw, \
+             and one bad element aborts the whole array decode"
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(checked_at).is_ok(),
+            "checked_at must be RFC3339, got {checked_at:?}"
+        );
+        assert!(
+            feed.get("icon").is_some(),
+            "icon must always be present (null when absent), never an omitted key"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_nested_entry_feed_matches_top_level_feed_shape() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    let app = make_app(pool);
+
+    let (_, feeds) = get_json(&app, "/v1/feeds").await;
+    let (_, entries) = get_json(&app, "/v1/entries").await;
+
+    let mut top_level: Vec<&String> = feeds[0].as_object().unwrap().keys().collect();
+    let mut nested: Vec<&String> = entries["entries"][0]["feed"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    top_level.sort();
+    nested.sort();
+
+    assert_eq!(
+        top_level, nested,
+        "the feed object nested in an entry must have the same keys as a \
+         top-level /v1/feeds object: clients decode both with one model"
+    );
+}
+
+#[tokio::test]
+async fn test_entry_has_miniflux_optional_collections() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    let app = make_app(pool);
+
+    let (status, json) = get_json(&app, "/v1/entries").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let entry = &json["entries"][0];
+    assert!(
+        entry["enclosures"].is_array(),
+        "enclosures must be an array, never absent or null"
+    );
+    assert!(
+        entry["tags"].is_array(),
+        "tags must be an array, never absent or null"
+    );
+    assert!(entry["comments_url"].is_string());
+    assert!(entry["share_code"].is_string());
+}
+
+#[tokio::test]
+async fn test_version_is_miniflux_compatible() {
+    let pool = setup_test_db().await;
+    let app = make_app(pool);
+    let (status, json) = get_json(&app, "/v1/version").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let version = json["version"].as_str().unwrap();
+    assert!(
+        version.starts_with("2."),
+        "clients gate features on a Miniflux 2.x version string, got {version:?}"
+    );
+    for key in ["commit", "build_date", "go_version", "compiler", "arch", "os"] {
+        assert!(json.get(key).is_some(), "/v1/version must include {key}");
+    }
+}

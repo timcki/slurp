@@ -28,5 +28,8 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(api::miniflux::handlers::healthcheck))
         .route("/readiness", get(api::miniflux::handlers::healthcheck))
         .route("/readyz", get(api::miniflux::handlers::healthcheck))
+        // Miniflux also serves the version as plain text at the root; some
+        // clients probe this to sniff the backend before authenticating.
+        .route("/version", get(api::miniflux::handlers::version_text))
         .with_state(state)
 }
