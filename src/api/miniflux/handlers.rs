@@ -5,8 +5,9 @@ use axum::{
     Json,
 };
 use std::collections::HashMap;
+use tracing::warn;
 
-use crate::db;
+use crate::{db, extract};
 use crate::server::AppState;
 use super::types::*;
 
@@ -238,7 +239,7 @@ pub async fn create_feed(
         ));
     }
 
-    let feed_id = db::create_feed(&state.pool, req.feed_url.trim(), req.category_id)
+    let feed_id = db::create_feed(&state.pool, req.feed_url.trim(), req.category_id, req.crawler)
         .await
         .map_err(|_| {
             (
@@ -286,6 +287,7 @@ pub async fn update_feed(
         req.feed_url.as_deref(),
         req.site_url.as_deref(),
         req.category_id,
+        req.crawler,
     )
     .await
     .map_err(|_| {
@@ -466,6 +468,63 @@ pub async fn get_entry(
             }),
         ))?;
     Ok(Json(EntryResponse::from(entry)))
+}
+
+/// Fetch the entry's page and return the article extracted from it.
+pub async fn fetch_entry_content(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(params): Query<FetchContentParams>,
+) -> Result<Json<FetchContentResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let entry = db::get_entry(&state.pool, id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error_message: "Unable to fetch entry".to_string(),
+                }),
+            )
+        })?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error_message: "Entry not found".to_string(),
+            }),
+        ))?;
+
+    let content = async {
+        let client = extract::client()?;
+        extract::fetch_content(&client, &entry.url).await
+    }
+    .await
+    .map_err(|e| {
+        warn!(entry_id = id, url = %entry.url, "content fetch failed: {e:#}");
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error_message: format!("Unable to fetch the original content: {e}"),
+            }),
+        )
+    })?;
+
+    if params.update_content {
+        db::update_entry_content(&state.pool, id, &content)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error_message: "Unable to update entry".to_string(),
+                    }),
+                )
+            })?;
+    }
+
+    Ok(Json(FetchContentResponse {
+        reading_time: reading_time(&content),
+        content,
+    }))
 }
 
 pub async fn update_entries(

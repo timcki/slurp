@@ -62,6 +62,10 @@ pub fn v1_router() -> Router<AppState> {
         )
         .route("/entries/{id}", get(handlers::get_entry))
         .route("/entries/{id}/bookmark", put(handlers::toggle_bookmark))
+        .route(
+            "/entries/{id}/fetch-content",
+            get(handlers::fetch_entry_content),
+        )
         // Icons
         .route("/icons/{id}", get(handlers::get_icon))
         // OPML

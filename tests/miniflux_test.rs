@@ -769,3 +769,112 @@ async fn test_version_is_miniflux_compatible() {
         assert!(json.get(key).is_some(), "/v1/version must include {key}");
     }
 }
+
+// --- Full content ---
+
+/// Serve one article page on a local port and return its URL.
+async fn serve_article() -> String {
+    let paragraph = "<p>The second law of thermodynamics says that entropy \
+        only ever grows, and a long enough wait turns every structure into a \
+        thin, even haze of particles with nothing left to do.</p>";
+    let page = format!(
+        "<html><head><title>Brains</title></head><body>\
+         <nav><a href=\"/\">Home</a></nav>\
+         <article><h1>Brains</h1>{}</article>\
+         <footer>Subscribe to our newsletter</footer></body></html>",
+        paragraph.repeat(8)
+    );
+    let app = axum::Router::new().route(
+        "/post",
+        axum::routing::get(move || {
+            let page = page.clone();
+            async move { axum::response::Html(page) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/post")
+}
+
+#[tokio::test]
+async fn test_feed_crawler_defaults_off_and_can_be_set() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    let app = make_app(pool);
+
+    let (_, json) = get_json(&app, "/v1/feeds/1").await;
+    assert_eq!(json["crawler"], false);
+
+    let (status, json) =
+        request_with_body(&app, "PUT", "/v1/feeds/1", json!({"crawler": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["crawler"], true);
+
+    // the feed nested in an entry reports it too, and other feeds are untouched.
+    let (_, json) = get_json(&app, "/v1/entries/1").await;
+    assert_eq!(json["feed"]["crawler"], true);
+    let (_, json) = get_json(&app, "/v1/feeds/2").await;
+    assert_eq!(json["crawler"], false);
+
+    let (status, json) = request_with_body(
+        &app,
+        "POST",
+        "/v1/feeds",
+        json!({"feed_url": "http://full.com/rss", "category_id": 1, "crawler": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(json["crawler"], true);
+}
+
+#[tokio::test]
+async fn test_fetch_content_returns_the_article() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    let url = serve_article().await;
+    sqlx::query("UPDATE items SET url = ? WHERE id = 1")
+        .bind(&url)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = make_app(pool);
+
+    let (status, json) = get_json(&app, "/v1/entries/1/fetch-content").await;
+    assert_eq!(status, StatusCode::OK);
+    let content = json["content"].as_str().unwrap();
+    assert!(content.contains("second law of thermodynamics"));
+    assert!(!content.contains("Subscribe to our newsletter"));
+    assert_eq!(json["reading_time"], 2);
+
+    // without update_content the stored entry keeps the feed's text.
+    let (_, json) = get_json(&app, "/v1/entries/1").await;
+    assert_eq!(json["content"], "Content one");
+
+    let (status, _) = get_json(&app, "/v1/entries/1/fetch-content?update_content=true").await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, json) = get_json(&app, "/v1/entries/1").await;
+    assert!(json["content"].as_str().unwrap().contains("second law of thermodynamics"));
+    assert_eq!(json["reading_time"], 2);
+}
+
+#[tokio::test]
+async fn test_fetch_content_errors() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    // nothing listens on port 9, so the page cannot be fetched.
+    sqlx::query("UPDATE items SET url = 'http://127.0.0.1:9/post' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = make_app(pool);
+
+    let (status, _) = get_json(&app, "/v1/entries/999/fetch-content").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, json) =
+        get_json(&app, "/v1/entries/1/fetch-content?update_content=true").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(json["error_message"].as_str().unwrap().contains("original content"));
+    let (_, json) = get_json(&app, "/v1/entries/1").await;
+    assert_eq!(json["content"], "Content one");
+}

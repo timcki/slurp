@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod db;
+mod extract;
 mod fetcher;
 mod server;
 

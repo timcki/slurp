@@ -190,13 +190,15 @@ pub struct FeedWithCategory {
     pub favicon_id: Option<i64>,
     pub group_id: i64,
     pub last_fetched_at: Option<i64>,
+    /// Fetch each new entry's page for its full content.
+    pub crawler: bool,
     pub category_id: i64,
     pub category_title: String,
 }
 
 pub async fn get_feeds_with_categories(pool: &SqlitePool) -> Result<Vec<FeedWithCategory>> {
     let rows = sqlx::query_as::<_, FeedWithCategory>(
-        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, \
+        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, f.crawler, \
          g.id AS category_id, g.name AS category_title \
          FROM feeds f JOIN groups g ON f.group_id = g.id ORDER BY f.title",
     )
@@ -207,7 +209,7 @@ pub async fn get_feeds_with_categories(pool: &SqlitePool) -> Result<Vec<FeedWith
 
 pub async fn get_feed_with_category(pool: &SqlitePool, id: i64) -> Result<Option<FeedWithCategory>> {
     let row = sqlx::query_as::<_, FeedWithCategory>(
-        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, \
+        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, f.crawler, \
          g.id AS category_id, g.name AS category_title \
          FROM feeds f JOIN groups g ON f.group_id = g.id WHERE f.id = ?",
     )
@@ -219,7 +221,7 @@ pub async fn get_feed_with_category(pool: &SqlitePool, id: i64) -> Result<Option
 
 pub async fn get_category_feeds(pool: &SqlitePool, category_id: i64) -> Result<Vec<FeedWithCategory>> {
     let rows = sqlx::query_as::<_, FeedWithCategory>(
-        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, \
+        "SELECT f.id, f.url, f.title, f.site_url, f.favicon_id, f.group_id, f.last_fetched_at, f.crawler, \
          g.id AS category_id, g.name AS category_title \
          FROM feeds f JOIN groups g ON f.group_id = g.id WHERE f.group_id = ? ORDER BY f.title",
     )
@@ -229,10 +231,16 @@ pub async fn get_category_feeds(pool: &SqlitePool, category_id: i64) -> Result<V
     Ok(rows)
 }
 
-pub async fn create_feed(pool: &SqlitePool, feed_url: &str, category_id: i64) -> Result<i64> {
-    let result = sqlx::query("INSERT INTO feeds (url, group_id) VALUES (?, ?)")
+pub async fn create_feed(
+    pool: &SqlitePool,
+    feed_url: &str,
+    category_id: i64,
+    crawler: bool,
+) -> Result<i64> {
+    let result = sqlx::query("INSERT INTO feeds (url, group_id, crawler) VALUES (?, ?, ?)")
         .bind(feed_url)
         .bind(category_id)
+        .bind(crawler)
         .execute(pool)
         .await?;
     Ok(result.last_insert_rowid())
@@ -245,6 +253,7 @@ pub async fn update_feed(
     feed_url: Option<&str>,
     site_url: Option<&str>,
     category_id: Option<i64>,
+    crawler: Option<bool>,
 ) -> Result<bool> {
     // Build SET clauses dynamically
     let mut sets = Vec::new();
@@ -259,6 +268,9 @@ pub async fn update_feed(
     }
     if category_id.is_some() {
         sets.push("group_id = ?");
+    }
+    if crawler.is_some() {
+        sets.push("crawler = ?");
     }
     if sets.is_empty() {
         return Ok(false);
@@ -275,6 +287,9 @@ pub async fn update_feed(
         query = query.bind(v);
     }
     if let Some(v) = category_id {
+        query = query.bind(v);
+    }
+    if let Some(v) = crawler {
         query = query.bind(v);
     }
     query = query.bind(id);
@@ -345,6 +360,7 @@ pub struct EntryRow {
     // both with one model break otherwise.
     pub feed_checked_at: Option<i64>,
     pub feed_favicon_id: Option<i64>,
+    pub feed_crawler: bool,
     pub category_id: i64,
     pub category_title: String,
 }
@@ -355,6 +371,7 @@ const ENTRY_SELECT: &str = "SELECT i.id, i.feed_id, i.title, i.author, i.content
      i.published_at, i.created_at, i.changed_at, \
      f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
      f.last_fetched_at AS feed_checked_at, f.favicon_id AS feed_favicon_id, \
+     f.crawler AS feed_crawler, \
      g.id AS category_id, g.name AS category_title";
 
 /// Filter/pagination parameters for entry queries.
@@ -578,17 +595,18 @@ pub struct FetcherFeed {
     pub id: i64,
     pub url: String,
     pub favicon_id: Option<i64>,
+    pub crawler: bool,
 }
 
 pub async fn get_all_feeds(pool: &SqlitePool) -> Result<Vec<FetcherFeed>> {
-    let feeds = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id FROM feeds")
+    let feeds = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id, crawler FROM feeds")
         .fetch_all(pool)
         .await?;
     Ok(feeds)
 }
 
 pub async fn get_single_feed_for_fetch(pool: &SqlitePool, feed_id: i64) -> Result<Option<FetcherFeed>> {
-    let feed = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id FROM feeds WHERE id = ?")
+    let feed = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id, crawler FROM feeds WHERE id = ?")
         .bind(feed_id)
         .fetch_optional(pool)
         .await?;
@@ -656,6 +674,25 @@ pub async fn insert_item(
     .bind(published_at)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+pub async fn item_exists(pool: &SqlitePool, guid: &str) -> Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM items WHERE guid = ?")
+        .bind(guid)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.is_some())
+}
+
+/// Replace an entry's content, e.g. with the full article from its page.
+pub async fn update_entry_content(pool: &SqlitePool, id: i64, content: &str) -> Result<()> {
+    // changed_at moves so incremental sync picks the new content up.
+    sqlx::query("UPDATE items SET content = ?, changed_at = unixepoch() WHERE id = ?")
+        .bind(content)
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

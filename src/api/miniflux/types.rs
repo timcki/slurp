@@ -148,6 +148,7 @@ impl FeedResponse {
         title: String,
         checked_at: Option<i64>,
         favicon_id: Option<i64>,
+        crawler: bool,
         category: CategoryResponse,
     ) -> Self {
         Self {
@@ -169,7 +170,7 @@ impl FeedResponse {
             urlrewrite_rules: String::new(),
             blocklist_rules: String::new(),
             keeplist_rules: String::new(),
-            crawler: false,
+            crawler,
             user_agent: String::new(),
             cookie: String::new(),
             username: String::new(),
@@ -198,6 +199,7 @@ impl From<db::FeedWithCategory> for FeedResponse {
             f.title,
             f.last_fetched_at,
             f.favicon_id,
+            f.crawler,
             CategoryResponse::plain(f.category_id, f.category_title),
         )
     }
@@ -244,10 +246,7 @@ impl From<db::EntryRow> for EntryResponse {
     fn from(e: db::EntryRow) -> Self {
         let status = if e.is_read == 1 { "read" } else { "unread" }.to_string();
 
-        // simple reading time estimate: ~200 words/min. Miniflux rounds up, so
-        // a non-empty entry is never below 1, and an empty one is 0.
-        let word_count = e.content.split_whitespace().count();
-        let reading_time = word_count.div_ceil(200) as i64;
+        let reading_time = reading_time(&e.content);
 
         Self {
             id: e.id,
@@ -275,10 +274,30 @@ impl From<db::EntryRow> for EntryResponse {
                 e.feed_title,
                 e.feed_checked_at,
                 e.feed_favicon_id,
+                e.feed_crawler,
                 CategoryResponse::plain(e.category_id, e.category_title),
             ),
         }
     }
+}
+
+/// Simple reading time estimate: ~200 words/min. Miniflux rounds up, so a
+/// non-empty entry is never below 1, and an empty one is 0.
+pub fn reading_time(content: &str) -> i64 {
+    content.split_whitespace().count().div_ceil(200) as i64
+}
+
+#[derive(Debug, Serialize)]
+pub struct FetchContentResponse {
+    pub content: String,
+    pub reading_time: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FetchContentParams {
+    /// Store the fetched content on the entry as well as returning it.
+    #[serde(default)]
+    pub update_content: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -379,6 +398,8 @@ pub struct UpdateCategoryRequest {
 pub struct CreateFeedRequest {
     pub feed_url: String,
     pub category_id: i64,
+    #[serde(default)]
+    pub crawler: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,6 +412,8 @@ pub struct UpdateFeedRequest {
     pub site_url: Option<String>,
     #[serde(default)]
     pub category_id: Option<i64>,
+    #[serde(default)]
+    pub crawler: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

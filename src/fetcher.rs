@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 use url::Url;
 
-use crate::db;
+use crate::{db, extract};
 
 fn resolve_url(base: &str, url: &str) -> Option<String> {
     Url::parse(url)
@@ -153,6 +153,7 @@ async fn fetch_feed(
         }
     }
 
+    let crawler = extract::client()?;
     for entry in parsed.entries {
         let guid = entry.id;
         let entry_title = entry.title.map(|t| t.content).unwrap_or_default();
@@ -172,6 +173,23 @@ async fn fetch_feed(
             .or_else(|| entry.summary.map(|s| s.content))
             .unwrap_or_default();
         let published_at = entry.published.or(entry.updated).map(|dt| dt.timestamp());
+
+        // only crawl entries we have not stored yet: one page load per
+        // article, not one per fetch cycle.
+        let content = if feed.crawler
+            && !url.is_empty()
+            && !db::item_exists(pool, &guid).await?
+        {
+            match extract::fetch_content(&crawler, &url).await {
+                Ok(full) => full,
+                Err(e) => {
+                    warn!(feed_id = feed.id, %url, "content fetch failed: {e:#}");
+                    content
+                }
+            }
+        } else {
+            content
+        };
 
         db::insert_item(
             pool,
