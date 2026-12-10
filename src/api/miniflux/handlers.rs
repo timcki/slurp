@@ -493,7 +493,7 @@ pub async fn fetch_entry_content(
             }),
         ))?;
 
-    let content = async {
+    let page = async {
         let client = extract::client()?;
         extract::fetch_content(&client, &entry.url).await
     }
@@ -508,6 +508,7 @@ pub async fn fetch_entry_content(
         )
     })?;
 
+    let content = page.content;
     if params.update_content {
         db::update_entry_content(&state.pool, id, &content)
             .await
@@ -519,6 +520,12 @@ pub async fn fetch_entry_content(
                     }),
                 )
             })?;
+        // best effort: the article is what was asked for.
+        if let Some(image) = &page.image
+            && let Err(e) = db::set_entry_image_if_missing(&state.pool, id, image).await
+        {
+            warn!(entry_id = id, "could not store the entry picture: {e:#}");
+        }
     }
 
     Ok(Json(FetchContentResponse {

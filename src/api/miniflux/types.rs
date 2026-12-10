@@ -216,6 +216,35 @@ pub struct EnclosureResponse {
     pub media_progression: i64,
 }
 
+/// The entry's picture as Miniflux reports attachments, so clients that show
+/// image enclosures pick it up unchanged.
+fn entry_enclosures(entry_id: i64, image_url: &str) -> Vec<EnclosureResponse> {
+    if image_url.is_empty() {
+        return Vec::new();
+    }
+    let path = image_url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let mime_type = [
+        (".png", "image/png"),
+        (".webp", "image/webp"),
+        (".gif", "image/gif"),
+        (".avif", "image/avif"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+    ]
+    .iter()
+    .find(|(ext, _)| path.ends_with(ext))
+    .map_or("image/*", |(_, mime)| mime);
+    vec![EnclosureResponse {
+        id: entry_id,
+        user_id: 1,
+        entry_id,
+        url: image_url.to_string(),
+        mime_type: mime_type.to_string(),
+        size: 0,
+        media_progression: 0,
+    }]
+}
+
 #[derive(Debug, Serialize)]
 pub struct EntryResponse {
     pub id: i64,
@@ -265,7 +294,7 @@ impl From<db::EntryRow> for EntryResponse {
             share_code: String::new(),
             starred: e.is_starred == 1,
             reading_time,
-            enclosures: Vec::new(),
+            enclosures: entry_enclosures(e.id, &e.image_url),
             tags: Vec::new(),
             feed: FeedResponse::build(
                 e.feed_id,

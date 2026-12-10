@@ -23,8 +23,16 @@ pub fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-/// Download `url` and return the article in it as HTML.
-pub async fn fetch_content(client: &reqwest::Client, url: &str) -> Result<String> {
+/// What a page yields: the article as HTML and the picture the page names
+/// as its own (og:image and the like), which is often not in the article.
+#[derive(Debug)]
+pub struct Page {
+    pub content: String,
+    pub image: Option<String>,
+}
+
+/// Download `url` and return the article in it.
+pub async fn fetch_content(client: &reqwest::Client, url: &str) -> Result<Page> {
     let parsed = Url::parse(url).with_context(|| format!("invalid entry url {url:?}"))?;
     // entry urls come from the feed, which we don't control.
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -55,14 +63,20 @@ pub async fn fetch_content(client: &reqwest::Client, url: &str) -> Result<String
 
 /// Extract the article from a page's HTML. `url` makes relative links and
 /// image sources absolute.
-pub fn extract(html: &str, url: &str) -> Result<String> {
+pub fn extract(html: &str, url: &str) -> Result<Page> {
     let mut readability = Readability::new(html, Some(url), None)?;
     let article = readability.parse()?;
     let content = article.content.trim();
     if content.is_empty() {
         bail!("no article content found");
     }
-    Ok(content.to_string())
+    let image = article
+        .image
+        .as_deref()
+        .and_then(|image| Url::parse(url).ok()?.join(image.trim()).ok())
+        .filter(|image| matches!(image.scheme(), "http" | "https"))
+        .map(|image| image.to_string());
+    Ok(Page { content: content.to_string(), image })
 }
 
 #[cfg(test)]
@@ -75,13 +89,16 @@ mod tests {
             only ever grows, and a long enough wait turns every structure \
             into a thin, even haze of particles with nothing left to do.</p>";
         let html = format!(
-            "<html><head><title>Brains</title></head><body>\
+            "<html><head><title>Brains</title>\
+             <meta property=\"og:image\" content=\"/img/lead.jpg\"></head><body>\
              <nav><a href=\"/\">Home</a><a href=\"/about\">About</a></nav>\
              <article><h1>Brains</h1>{}<img src=\"/img/a.png\"></article>\
              <footer>Subscribe to our newsletter</footer></body></html>",
             paragraph.repeat(8)
         );
-        let content = extract(&html, "https://example.com/post/1").unwrap();
+        let page = extract(&html, "https://example.com/post/1").unwrap();
+        assert_eq!(page.image.as_deref(), Some("https://example.com/img/lead.jpg"));
+        let content = page.content;
         assert!(content.contains("second law of thermodynamics"));
         assert!(!content.contains("Subscribe to our newsletter"));
         assert!(content.contains("https://example.com/img/a.png"));

@@ -17,6 +17,36 @@ fn resolve_url(base: &str, url: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
+/// The picture a feed attaches to an entry outside its content: a
+/// media:thumbnail first, else the first media:content or enclosure that is an
+/// image. Podcast audio and video enclosures are not pictures.
+pub fn entry_image(media: &[feed_rs::model::MediaObject]) -> Option<String> {
+    let thumbnail = media
+        .iter()
+        .flat_map(|m| m.thumbnails.iter())
+        .map(|t| t.image.uri.clone())
+        .find(|uri| !uri.is_empty());
+    thumbnail.or_else(|| {
+        media
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|c| {
+                let url = c.url.as_ref()?;
+                let is_image = match &c.content_type {
+                    Some(kind) => kind.ty().as_str() == "image",
+                    None => {
+                        let path = url.path().to_ascii_lowercase();
+                        [".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]
+                            .iter()
+                            .any(|ext| path.ends_with(ext))
+                    }
+                };
+                is_image.then(|| url.to_string())
+            })
+            .next()
+    })
+}
+
 /// Run the periodic fetch loop, also listening for manual refresh triggers.
 pub async fn run(
     pool: SqlitePool,
@@ -173,6 +203,9 @@ async fn fetch_feed(
             .or_else(|| entry.summary.map(|s| s.content))
             .unwrap_or_default();
         let published_at = entry.published.or(entry.updated).map(|dt| dt.timestamp());
+        let mut image_url = entry_image(&entry.media)
+            .and_then(|image| resolve_url(&feed.url, &image))
+            .unwrap_or_default();
 
         // only crawl entries we have not stored yet: one page load per
         // article, not one per fetch cycle.
@@ -181,7 +214,14 @@ async fn fetch_feed(
             && !db::item_exists(pool, &guid).await?
         {
             match extract::fetch_content(&crawler, &url).await {
-                Ok(full) => full,
+                Ok(page) => {
+                    // the extracted article often lacks the lead picture
+                    // the feed's own content had; the page names it.
+                    if image_url.is_empty() {
+                        image_url = page.image.unwrap_or_default();
+                    }
+                    page.content
+                }
                 Err(e) => {
                     warn!(feed_id = feed.id, %url, "content fetch failed: {e:#}");
                     content
@@ -199,6 +239,7 @@ async fn fetch_feed(
             &author,
             &url,
             &content,
+            &image_url,
             published_at,
         )
         .await?;
@@ -224,4 +265,39 @@ async fn fetch_favicon(client: &reqwest::Client, url: &str) -> Result<String> {
     let bytes = response.bytes().await?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(format!("{mime};base64,{encoded}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entry_image;
+
+    fn image_of(item: &str) -> Option<String> {
+        let feed = format!(
+            r#"<?xml version="1.0"?><rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+            <channel><title>t</title><link>https://example.com</link><description>d</description>
+            <item><title>a</title><guid>1</guid>{item}</item></channel></rss>"#
+        );
+        let parsed = feed_rs::parser::parse(feed.as_bytes()).unwrap();
+        entry_image(&parsed.entries[0].media)
+    }
+
+    #[test]
+    fn takes_the_media_thumbnail() {
+        let image = image_of(r#"<media:thumbnail url="https://example.com/t.jpg"/>"#);
+        assert_eq!(image.as_deref(), Some("https://example.com/t.jpg"));
+    }
+
+    #[test]
+    fn takes_an_image_enclosure_or_media_content() {
+        let image = image_of(r#"<enclosure url="https://example.com/e.png" type="image/png" length="1"/>"#);
+        assert_eq!(image.as_deref(), Some("https://example.com/e.png"));
+        let image = image_of(r#"<media:content url="https://example.com/c.webp" medium="image"/>"#);
+        assert_eq!(image.as_deref(), Some("https://example.com/c.webp"));
+    }
+
+    #[test]
+    fn ignores_audio_and_entries_without_media() {
+        assert_eq!(image_of(r#"<enclosure url="https://example.com/e.mp3" type="audio/mpeg" length="1"/>"#), None);
+        assert_eq!(image_of(""), None);
+    }
 }

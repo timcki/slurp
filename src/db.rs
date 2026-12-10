@@ -346,6 +346,7 @@ pub struct EntryRow {
     pub author: String,
     pub content: String,
     pub url: String,
+    pub image_url: String,
     pub is_read: i32,
     pub is_starred: i32,
     pub published_at: Option<i64>,
@@ -367,7 +368,7 @@ pub struct EntryRow {
 
 /// Column list shared by every EntryRow query, so the nested feed object can
 /// never drift out of sync with FeedResponse.
-const ENTRY_SELECT: &str = "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.is_read, i.is_starred, \
+const ENTRY_SELECT: &str = "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.image_url, i.is_read, i.is_starred, \
      i.published_at, i.created_at, i.changed_at, \
      f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
      f.last_fetched_at AS feed_checked_at, f.favicon_id AS feed_favicon_id, \
@@ -656,14 +657,15 @@ pub async fn insert_item(
     author: &str,
     url: &str,
     content: &str,
+    image_url: &str,
     published_at: Option<i64>,
 ) -> Result<()> {
     sqlx::query(
         // changed_at MUST be set here. the column defaults to 0, and the
         // Miniflux `?after=` / `?before=` params filter on it, so an entry left
         // at 0 is invisible to every incremental-sync request a client makes.
-        "INSERT OR IGNORE INTO items (feed_id, guid, title, author, url, content, published_at, changed_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())",
+        "INSERT OR IGNORE INTO items (feed_id, guid, title, author, url, content, image_url, published_at, changed_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())",
     )
     .bind(feed_id)
     .bind(guid)
@@ -671,9 +673,22 @@ pub async fn insert_item(
     .bind(author)
     .bind(url)
     .bind(content)
+    .bind(image_url)
     .bind(published_at)
     .execute(pool)
     .await?;
+
+    // entries stored before pictures were kept get theirs on the next fetch
+    // that still lists them. changed_at moves so incremental sync sees it.
+    if !image_url.is_empty() {
+        sqlx::query(
+            "UPDATE items SET image_url = ?, changed_at = unixepoch() WHERE guid = ? AND image_url = ''",
+        )
+        .bind(image_url)
+        .bind(guid)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 
@@ -690,6 +705,16 @@ pub async fn update_entry_content(pool: &SqlitePool, id: i64, content: &str) -> 
     // changed_at moves so incremental sync picks the new content up.
     sqlx::query("UPDATE items SET content = ?, changed_at = unixepoch() WHERE id = ?")
         .bind(content)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Give an entry a picture if it has none yet.
+pub async fn set_entry_image_if_missing(pool: &SqlitePool, id: i64, image_url: &str) -> Result<()> {
+    sqlx::query("UPDATE items SET image_url = ?, changed_at = unixepoch() WHERE id = ? AND image_url = ''")
+        .bind(image_url)
         .bind(id)
         .execute(pool)
         .await?;

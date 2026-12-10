@@ -624,6 +624,7 @@ async fn test_insert_item_sets_changed_at() {
         "Dana",
         "http://example.com/new",
         "Fresh content",
+        "",
         Some(4000),
     )
     .await
@@ -659,6 +660,7 @@ async fn test_incremental_sync_returns_new_entries() {
         "Dana",
         "http://example.com/new",
         "Fresh content",
+        "",
         Some(4000),
     )
     .await
@@ -877,4 +879,25 @@ async fn test_fetch_content_errors() {
     assert!(json["error_message"].as_str().unwrap().contains("original content"));
     let (_, json) = get_json(&app, "/v1/entries/1").await;
     assert_eq!(json["content"], "Content one");
+}
+
+#[tokio::test]
+async fn test_entry_picture_is_an_image_enclosure_and_is_backfilled() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+
+    // an entry stored without a picture gets one when a later fetch has it.
+    slurp::db::insert_item(&pool, 1, "guid1", "Article One", "Alice", "http://example.com/1", "x", "http://example.com/a.png?w=2", Some(1000))
+        .await
+        .unwrap();
+
+    let app = make_app(pool);
+    let (status, json) = get_json(&app, "/v1/entries/1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["content"], "Content one");
+    assert_eq!(json["enclosures"][0]["url"], "http://example.com/a.png?w=2");
+    assert_eq!(json["enclosures"][0]["mime_type"], "image/png");
+
+    let (_, json) = get_json(&app, "/v1/entries/2").await;
+    assert_eq!(json["enclosures"].as_array().unwrap().len(), 0);
 }
