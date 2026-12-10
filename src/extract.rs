@@ -106,6 +106,26 @@ pub fn is_summary_of(feed_content: &str, page_content: &str) -> bool {
     page >= feed * 2 && page >= feed + 150
 }
 
+/// Below this many words a feed's typical entry is a note or a teaser, not
+/// a whole article.
+const ARTICLE_WORDS: usize = 300;
+
+/// How many words a feed's typical entry has: the median of `counts`.
+pub fn typical_words(mut counts: Vec<usize>) -> usize {
+    if counts.is_empty() {
+        return 0;
+    }
+    counts.sort_unstable();
+    counts[counts.len() / 2]
+}
+
+/// Whether an entry of `words` is a stub among entries that typically carry
+/// `typical` words: the feed sends whole articles, just not this one. A feed
+/// of notes or teasers has no stubs; whether to crawl it is decided apart.
+pub fn is_stub(words: usize, typical: usize) -> bool {
+    typical >= ARTICLE_WORDS && words * 4 < typical
+}
+
 /// Whether two addresses are on the same site: the same host, give or take
 /// a `www.`, or one a subdomain of the other. A link blog or an aggregator
 /// points at other people's pages, which must not replace its own words.
@@ -139,6 +159,20 @@ mod tests {
         assert!(!is_summary_of(&article, &article));
         // a short post whose page adds little, e.g. a paywall's teaser.
         assert!(!is_summary_of(teaser, &"<p>word </p>".repeat(60)));
+    }
+
+    #[test]
+    fn finds_the_stubs_among_whole_articles() {
+        // a reading list that sends whole articles, and one it could not get.
+        let typical = typical_words(vec![1596, 4343, 541, 15, 2974]);
+        assert_eq!(typical, 1596);
+        assert!(is_stub(15, typical));
+        assert!(!is_stub(541, typical));
+        // a link blog's notes and a link aggregator's one-liners are what
+        // those feeds send, not stubs.
+        assert!(!is_stub(40, typical_words(vec![120, 80, 40, 200, 60])));
+        assert!(!is_stub(5, typical_words(vec![12, 9, 5, 14])));
+        assert_eq!(typical_words(vec![]), 0);
     }
 
     #[test]

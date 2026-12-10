@@ -90,6 +90,19 @@ const PROBE_ENTRIES: usize = 3;
 /// How many stored entries of a crawling feed get their page per fetch, so
 /// that catching up on a long history is spread over many cycles.
 const BACKFILL_PER_FETCH: i64 = 25;
+/// How many stored entries, with the ones in the feed, tell what a feed's
+/// typical entry is.
+const TYPICAL_ENTRIES: i64 = 20;
+
+/// What a feed published for an entry: its content, else its summary.
+fn entry_content(entry: &feed_rs::model::Entry) -> &str {
+    entry
+        .content
+        .as_ref()
+        .and_then(|c| c.body.as_deref())
+        .or_else(|| entry.summary.as_ref().map(|s| s.content.as_str()))
+        .unwrap_or_default()
+}
 
 /// Fetch one feed now.
 pub async fn fetch_single(pool: &SqlitePool, feed_id: i64) -> Result<()> {
@@ -199,8 +212,8 @@ async fn fetch_feed(
     // an entry probed here is not fetched again below.
     let mut pages: HashMap<String, extract::Page> = HashMap::new();
     let mut crawl = feed.crawler;
+    let site = if site_url.is_empty() { feed.url.as_str() } else { site_url.as_str() };
     if !feed.crawler_decided {
-        let site = if site_url.is_empty() { feed.url.as_str() } else { site_url.as_str() };
         let mut probed = 0;
         let mut summaries = 0;
         for entry in &parsed.entries {
@@ -211,12 +224,7 @@ async fn fetch_feed(
             if !extract::same_site(&url, site) {
                 continue;
             }
-            let content = entry
-                .content
-                .as_ref()
-                .and_then(|c| c.body.as_deref())
-                .or_else(|| entry.summary.as_ref().map(|s| s.content.as_str()))
-                .unwrap_or_default();
+            let content = entry_content(entry);
             probed += 1;
             match extract::fetch_content(&crawler, &url).await {
                 Ok(page) => {
@@ -236,6 +244,34 @@ async fn fetch_feed(
             db::decide_feed_crawler(pool, feed.id, crawl).await?;
         }
     }
+
+    // a feed that does not crawl may still carry the whole article of each
+    // page it links to, and only a link when it could not get one. those
+    // stubs get their page. the feed's own pages are the crawler's business,
+    // and a link blog's notes are short, so it counts entries that link
+    // elsewhere and finds no stubs among notes.
+    let typical = if crawl {
+        0
+    } else {
+        let stored = db::get_recent_item_contents(pool, feed.id, TYPICAL_ENTRIES).await?;
+        let fresh = parsed.entries.iter().filter_map(|entry| {
+            Some((entry.links.first()?.href.as_str(), entry_content(entry)))
+        });
+        let counts = stored
+            .iter()
+            .map(|(url, content)| (url.as_str(), content.as_str()))
+            .chain(fresh)
+            .filter(|(url, _)| !url.is_empty() && !extract::same_site(url, site))
+            .map(|(_, content)| extract::word_count(content))
+            .collect();
+        extract::typical_words(counts)
+    };
+    let is_stub = |url: &str, content: &str| {
+        !crawl
+            && !url.is_empty()
+            && !extract::same_site(url, site)
+            && extract::is_stub(extract::word_count(content), typical)
+    };
 
     for entry in parsed.entries {
         let guid = entry.id;
@@ -262,7 +298,8 @@ async fn fetch_feed(
 
         // only crawl entries we have not stored yet: one page load per
         // article, not one per fetch cycle.
-        let is_new = crawl && !url.is_empty() && !db::item_exists(pool, &guid).await?;
+        let wants_page = crawl || is_stub(&url, &content);
+        let is_new = wants_page && !url.is_empty() && !db::item_exists(pool, &guid).await?;
         let mut fetched = None;
         let content = if is_new {
             let page = match pages.remove(&url) {
@@ -271,7 +308,8 @@ async fn fetch_feed(
             };
             fetched = Some(page.is_ok());
             match page {
-                Ok(page) => {
+                // a stub keeps its words unless the page has the article.
+                Ok(page) if crawl || extract::is_summary_of(&content, &page.content) => {
                     // the extracted article often lacks the lead picture
                     // the feed's own content had; the page names it.
                     if image_url.is_empty() {
@@ -279,6 +317,7 @@ async fn fetch_feed(
                     }
                     page.content
                 }
+                Ok(_) => content,
                 Err(e) => {
                     warn!(feed_id = feed.id, %url, "content fetch failed: {e:#}");
                     content
@@ -307,6 +346,8 @@ async fn fetch_feed(
 
     if crawl {
         backfill(pool, &crawler, feed.id, pages).await?;
+    } else if typical > 0 {
+        backfill_stubs(pool, &crawler, feed.id, |url, content| is_stub(url, content)).await?;
     }
 
     info!(feed_id = feed.id, "done");
@@ -335,6 +376,38 @@ async fn backfill(
                 }
                 if let Some(image) = &page.image {
                     db::set_entry_image_if_missing(pool, item.id, image).await?;
+                }
+                db::set_item_crawled(pool, item.id, true).await?;
+            }
+            Err(e) => {
+                warn!(feed_id, url = %item.url, "content fetch failed: {e:#}");
+                db::set_item_crawled(pool, item.id, false).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give a feed's stored stubs their page, a few per fetch.
+async fn backfill_stubs(
+    pool: &SqlitePool,
+    crawler: &reqwest::Client,
+    feed_id: i64,
+    is_stub: impl Fn(&str, &str) -> bool,
+) -> Result<()> {
+    // the shortest entries are the stubs; the rest are left as they are,
+    // to be crawled should the feed start crawling.
+    for item in db::get_shortest_uncrawled_items(pool, feed_id, BACKFILL_PER_FETCH).await? {
+        if !is_stub(&item.url, &item.content) {
+            continue;
+        }
+        match extract::fetch_content(crawler, &item.url).await {
+            Ok(page) => {
+                if extract::is_summary_of(&item.content, &page.content) {
+                    db::update_entry_content(pool, item.id, &page.content).await?;
+                    if let Some(image) = &page.image {
+                        db::set_entry_image_if_missing(pool, item.id, image).await?;
+                    }
                 }
                 db::set_item_crawled(pool, item.id, true).await?;
             }

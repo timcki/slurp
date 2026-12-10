@@ -738,6 +738,32 @@ pub async fn get_uncrawled_items(pool: &SqlitePool, feed_id: i64, limit: i64) ->
     Ok(items)
 }
 
+/// The same, shortest first: where a feed's stubs are, when it otherwise
+/// sends whole articles.
+pub async fn get_shortest_uncrawled_items(pool: &SqlitePool, feed_id: i64, limit: i64) -> Result<Vec<UncrawledItem>> {
+    let items = sqlx::query_as::<_, UncrawledItem>(
+        "SELECT id, url, content FROM items WHERE feed_id = ? AND crawled = 0 AND url != '' \
+         ORDER BY length(content), published_at DESC LIMIT ?",
+    )
+    .bind(feed_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(items)
+}
+
+/// A feed's newest stored entries, as their address and content.
+pub async fn get_recent_item_contents(pool: &SqlitePool, feed_id: i64, limit: i64) -> Result<Vec<(String, String)>> {
+    let items = sqlx::query_as::<_, (String, String)>(
+        "SELECT url, content FROM items WHERE feed_id = ? ORDER BY id DESC LIMIT ?",
+    )
+    .bind(feed_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(items)
+}
+
 /// Record that an entry's page was fetched, or that fetching it failed.
 pub async fn set_item_crawled(pool: &SqlitePool, id: i64, fetched: bool) -> Result<()> {
     sqlx::query("UPDATE items SET crawled = ? WHERE id = ?")

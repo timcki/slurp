@@ -149,6 +149,62 @@ async fn a_feed_that_links_elsewhere_is_left_alone() {
 }
 
 #[tokio::test]
+async fn a_reading_lists_stubs_get_their_page() {
+    let pool = setup_test_db().await;
+    let base = serve_site().await;
+    // a feed elsewhere that carries the whole of the articles it links to,
+    // save one it could not get.
+    let whole = format!("<p>{SENTENCE}</p>").repeat(16);
+    let stub = "<p>Someone | Site | 9th December | U</p><p>Read the full article on the site...</p>";
+    let feed = rss(&base, &whole)
+        .replace(&format!("<link>{base}</link>"), "<link>https://reading.example</link>")
+        .replacen(&whole, stub, 1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}/feed", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/feed", axum::routing::get(move || { let body = feed.clone(); async move { body } }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    add_feed(&pool, &url, false, true).await;
+    // stored on earlier fetches: a stub whose page is there, and one whose
+    // page is gone.
+    for (guid, path) in [("old", "post/9"), ("gone", "missing")] {
+        slurp::db::insert_item(&pool, 1, guid, "Old", "", &format!("{base}/{path}"), stub, "", Some(1))
+            .await
+            .unwrap();
+    }
+
+    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+
+    let (content, crawled) = item(&pool, "post-1").await;
+    assert!(content.contains("second law of thermodynamics"), "{content}");
+    assert_eq!(crawled, 1);
+    // the feed's own articles are kept as it sent them.
+    assert_eq!(item(&pool, "post-2").await, (whole.clone(), 0));
+    let (content, crawled) = item(&pool, "old").await;
+    assert!(content.contains("second law of thermodynamics"), "{content}");
+    assert_eq!(crawled, 1);
+    assert_eq!(item(&pool, "gone").await, (stub.to_string(), 2));
+}
+
+#[tokio::test]
+async fn a_link_blogs_notes_are_not_stubs() {
+    let pool = setup_test_db().await;
+    let base = serve_site().await;
+    let feed = rss(&base, "<p>A short note on this.</p>")
+        .replace(&format!("<link>{base}</link>"), "<link>https://notes.example</link>");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}/feed", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/feed", axum::routing::get(move || { let body = feed.clone(); async move { body } }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    add_feed(&pool, &url, false, true).await;
+
+    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+
+    assert_eq!(item(&pool, "post-1").await, ("<p>A short note on this.</p>".to_string(), 0));
+}
+
+#[tokio::test]
 async fn stored_entries_catch_up_once_their_feed_crawls() {
     let pool = setup_test_db().await;
     let base = serve_site().await;
