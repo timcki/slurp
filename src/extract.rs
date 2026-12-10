@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use dom_smoothie::Readability;
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue};
 use std::time::Duration;
 use url::Url;
 
@@ -10,16 +11,26 @@ use url::Url;
 const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 
 // many sites serve a stub or refuse outright without a browser-like agent.
+// some let feed readers through by name, and slurp speaks Miniflux's api.
 const USER_AGENT: &str = concat!(
     "Mozilla/5.0 (compatible; slurp/",
     env!("CARGO_PKG_VERSION"),
-    "; +https://github.com/timcki/slurp)"
+    "; Miniflux; +https://github.com/timcki/slurp)"
 );
 
 pub fn client() -> Result<reqwest::Client> {
+    // bot walls refuse a request that does not ask for a page like a
+    // browser does.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en"));
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
+        .default_headers(headers)
         .build()?)
 }
 
