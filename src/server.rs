@@ -4,7 +4,7 @@ use axum::Router;
 use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
-use crate::api;
+use crate::{api, extract};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -12,6 +12,8 @@ pub struct AppState {
     pub api_key: String,
     /// Send `Some(feed_id)` for single-feed refresh, `None` for all feeds.
     pub refresh_trigger: Option<broadcast::Sender<Option<i64>>>,
+    /// Fetches articles' pages for the fetch-content endpoint.
+    pub crawler: extract::Crawler,
 }
 
 pub fn router(state: AppState) -> Router {

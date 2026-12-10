@@ -60,6 +60,7 @@ fn make_app(pool: SqlitePool) -> axum::Router {
         pool,
         api_key: "test-token".to_string(),
         refresh_trigger: None,
+        crawler: slurp::extract::Crawler::new(None).unwrap(),
     };
     slurp::server::router(state)
 }

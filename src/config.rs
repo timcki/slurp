@@ -29,6 +29,10 @@ pub struct DatabaseConfig {
 #[derive(Debug, Deserialize)]
 pub struct FetcherConfig {
     pub interval_minutes: u64,
+    /// A FlareSolverr api, such as `http://127.0.0.1:8191/v1`, for article
+    /// pages that refuse slurp or need their scripts run.
+    #[serde(default)]
+    pub flaresolverr_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

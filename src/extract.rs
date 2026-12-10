@@ -42,14 +42,113 @@ pub struct Page {
     pub image: Option<String>,
 }
 
-/// Download `url` and return the article in it.
-pub async fn fetch_content(client: &reqwest::Client, url: &str) -> Result<Page> {
-    let parsed = Url::parse(url).with_context(|| format!("invalid entry url {url:?}"))?;
-    // entry urls come from the feed, which we don't control.
-    if !matches!(parsed.scheme(), "http" | "https") {
-        bail!("unsupported url scheme {:?}", parsed.scheme());
+/// Fetches articles' pages. Pages that refuse slurp, or that have no
+/// article until their scripts run, can be asked of a FlareSolverr
+/// instance, which loads them in a real browser.
+#[derive(Clone)]
+pub struct Crawler {
+    client: reqwest::Client,
+    solver: Option<Url>,
+}
+
+/// How long the solver may take over a page, and how long we wait for it.
+const SOLVER_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl Crawler {
+    /// `solver` is the address of a FlareSolverr api, such as
+    /// `http://127.0.0.1:8191/v1`.
+    pub fn new(solver: Option<&str>) -> Result<Self> {
+        let solver = solver
+            .map(|url| Url::parse(url).with_context(|| format!("invalid solver url {url:?}")))
+            .transpose()?;
+        Ok(Self { client: client()?, solver })
     }
 
+    /// Download `url` and return the article in it.
+    pub async fn fetch(&self, url: &str) -> Result<Page> {
+        let Some(solver) = &self.solver else {
+            return fetch_content(&self.client, url).await;
+        };
+        let error = match download(&self.client, url).await {
+            Ok((html, final_url)) => match parse(html, final_url).await {
+                Ok(page) => return Ok(page),
+                // the article may only appear once the page's scripts run.
+                Err(e) => e,
+            },
+            Err(e) if is_refusal(&e) => e,
+            Err(e) => return Err(e),
+        };
+        let (html, final_url) = solve(&self.client, solver, url)
+            .await
+            .map_err(|e| error.context(format!("and the solver failed: {e:#}")))?;
+        parse(html, final_url).await.context("page from the solver")
+    }
+}
+
+/// Whether a site turned the request away, as bot walls do, rather than
+/// the page being missing or behind a login.
+fn is_refusal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .and_then(|e| e.status())
+        .is_some_and(|status| matches!(status.as_u16(), 403 | 429 | 503))
+}
+
+/// Ask a FlareSolverr instance for the page at `url`, as its browser sees
+/// it once any challenge is passed.
+async fn solve(client: &reqwest::Client, solver: &Url, url: &str) -> Result<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        status: String,
+        #[serde(default)]
+        message: String,
+        solution: Option<Solution>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Solution {
+        url: String,
+        status: u16,
+        response: String,
+    }
+
+    let request = serde_json::json!({
+        "cmd": "request.get",
+        "url": url,
+        "maxTimeout": SOLVER_TIMEOUT.as_millis() as u64,
+    });
+    let reply = client
+        .post(solver.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(request.to_string())
+        // the browser gets its time, and the reply a little more.
+        .timeout(SOLVER_TIMEOUT + Duration::from_secs(15))
+        .send()
+        .await?
+        .bytes()
+        .await?;
+    let reply: Reply = serde_json::from_slice(&reply).context("unexpected reply from the solver")?;
+    let solution = match reply.solution {
+        Some(solution) if reply.status == "ok" => solution,
+        _ => bail!("{}: {}", reply.status, reply.message),
+    };
+    if !(200..300).contains(&solution.status) {
+        bail!("the page answered {}", solution.status);
+    }
+    if solution.response.len() > MAX_PAGE_BYTES {
+        bail!("page is larger than {MAX_PAGE_BYTES} bytes");
+    }
+    Ok((solution.response, solution.url))
+}
+
+/// Download `url` and return the article in it.
+pub async fn fetch_content(client: &reqwest::Client, url: &str) -> Result<Page> {
+    let (html, final_url) = download(client, url).await?;
+    parse(html, final_url).await
+}
+
+/// Download the page at `url`: its html, and where redirects left it.
+async fn download(client: &reqwest::Client, url: &str) -> Result<(String, String)> {
+    let parsed = check_url(url)?;
     let response = client.get(parsed).send().await?.error_for_status()?;
     if let Some(content_type) = response.headers().get("content-type")
         && let Ok(content_type) = content_type.to_str()
@@ -66,10 +165,22 @@ pub async fn fetch_content(client: &reqwest::Client, url: &str) -> Result<Page> 
     if body.len() > MAX_PAGE_BYTES {
         bail!("page is larger than {MAX_PAGE_BYTES} bytes");
     }
-    let html = String::from_utf8_lossy(&body).into_owned();
+    Ok((String::from_utf8_lossy(&body).into_owned(), final_url))
+}
 
+/// An entry's address, if it is a web page's.
+fn check_url(url: &str) -> Result<Url> {
+    let parsed = Url::parse(url).with_context(|| format!("invalid entry url {url:?}"))?;
+    // entry urls come from the feed, which we don't control.
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("unsupported url scheme {:?}", parsed.scheme());
+    }
+    Ok(parsed)
+}
+
+async fn parse(html: String, url: String) -> Result<Page> {
     // parsing is cpu-bound and the document is not Send.
-    tokio::task::spawn_blocking(move || extract(&html, &final_url)).await?
+    tokio::task::spawn_blocking(move || extract(&html, &url)).await?
 }
 
 /// Extract the article from a page's HTML. `url` makes relative links and

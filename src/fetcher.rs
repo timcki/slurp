@@ -51,6 +51,7 @@ pub fn entry_image(media: &[feed_rs::model::MediaObject]) -> Option<String> {
 /// Run the periodic fetch loop, also listening for manual refresh triggers.
 pub async fn run(
     pool: SqlitePool,
+    crawler: extract::Crawler,
     interval_minutes: u64,
     mut trigger_rx: broadcast::Receiver<Option<i64>>,
 ) {
@@ -60,7 +61,7 @@ pub async fn run(
         tokio::select! {
             _ = interval.tick() => {
                 info!("starting periodic feed fetch cycle");
-                if let Err(e) = fetch_all(&pool).await {
+                if let Err(e) = fetch_all(&pool, &crawler).await {
                     warn!("periodic feed fetch cycle failed: {e:#}");
                 }
             }
@@ -68,13 +69,13 @@ pub async fn run(
                 match trigger {
                     Some(feed_id) => {
                         info!(feed_id, "manual refresh triggered for single feed");
-                        if let Err(e) = fetch_single(&pool, feed_id).await {
+                        if let Err(e) = fetch_single(&pool, &crawler, feed_id).await {
                             warn!(feed_id, "manual feed refresh failed: {e:#}");
                         }
                     }
                     None => {
                         info!("manual refresh triggered for all feeds");
-                        if let Err(e) = fetch_all(&pool).await {
+                        if let Err(e) = fetch_all(&pool, &crawler).await {
                             warn!("manual feed fetch cycle failed: {e:#}");
                         }
                     }
@@ -105,17 +106,17 @@ fn entry_content(entry: &feed_rs::model::Entry) -> &str {
 }
 
 /// Fetch one feed now.
-pub async fn fetch_single(pool: &SqlitePool, feed_id: i64) -> Result<()> {
+pub async fn fetch_single(pool: &SqlitePool, crawler: &extract::Crawler, feed_id: i64) -> Result<()> {
     let feed = db::get_single_feed_for_fetch(pool, feed_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("feed {feed_id} not found"))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
-    fetch_feed(pool, &client, &feed).await
+    fetch_feed(pool, &client, crawler, &feed).await
 }
 
-async fn fetch_all(pool: &SqlitePool) -> Result<()> {
+async fn fetch_all(pool: &SqlitePool, crawler: &extract::Crawler) -> Result<()> {
     let feeds = db::get_all_feeds(pool).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -132,6 +133,7 @@ async fn fetch_all(pool: &SqlitePool) -> Result<()> {
     for feed in feeds {
         let pool = pool.clone();
         let client = client.clone();
+        let crawler = crawler.clone();
         let semaphore = semaphore.clone();
         let permit = if let Some(sem) = semaphore {
             Some(sem.acquire_owned().await.expect("semaphore closed"))
@@ -141,7 +143,7 @@ async fn fetch_all(pool: &SqlitePool) -> Result<()> {
 
         join_set.spawn(async move {
             let _permit = permit;
-            if let Err(e) = fetch_feed(&pool, &client, &feed).await {
+            if let Err(e) = fetch_feed(&pool, &client, &crawler, &feed).await {
                 warn!(feed_id = feed.id, url = %feed.url, "failed to fetch: {e:#}");
             }
         });
@@ -159,6 +161,7 @@ async fn fetch_all(pool: &SqlitePool) -> Result<()> {
 async fn fetch_feed(
     pool: &SqlitePool,
     client: &reqwest::Client,
+    crawler: &extract::Crawler,
     feed: &db::FetcherFeed,
 ) -> Result<()> {
     info!(feed_id = feed.id, url = %feed.url, "fetching");
@@ -205,8 +208,6 @@ async fn fetch_feed(
         }
     }
 
-    let crawler = extract::client()?;
-
     // a feed whose crawler setting nobody settled: compare what it publishes
     // for its newest entries with their pages. the pages are kept, so that
     // an entry probed here is not fetched again below.
@@ -226,7 +227,7 @@ async fn fetch_feed(
             }
             let content = entry_content(entry);
             probed += 1;
-            match extract::fetch_content(&crawler, &url).await {
+            match crawler.fetch(&url).await {
                 Ok(page) => {
                     if extract::is_summary_of(content, &page.content) {
                         summaries += 1;
@@ -304,7 +305,7 @@ async fn fetch_feed(
         let content = if is_new {
             let page = match pages.remove(&url) {
                 Some(page) => Ok(page),
-                None => extract::fetch_content(&crawler, &url).await,
+                None => crawler.fetch(&url).await,
             };
             fetched = Some(page.is_ok());
             match page {
@@ -345,9 +346,9 @@ async fn fetch_feed(
     }
 
     if crawl {
-        backfill(pool, &crawler, feed.id, pages).await?;
+        backfill(pool, crawler, feed.id, pages).await?;
     } else if typical > 0 {
-        backfill_stubs(pool, &crawler, feed.id, |url, content| is_stub(url, content)).await?;
+        backfill_stubs(pool, crawler, feed.id, |url, content| is_stub(url, content)).await?;
     }
 
     info!(feed_id = feed.id, "done");
@@ -358,14 +359,14 @@ async fn fetch_feed(
 /// few per fetch. `pages` are ones already downloaded in this fetch.
 async fn backfill(
     pool: &SqlitePool,
-    crawler: &reqwest::Client,
+    crawler: &extract::Crawler,
     feed_id: i64,
     mut pages: HashMap<String, extract::Page>,
 ) -> Result<()> {
     for item in db::get_uncrawled_items(pool, feed_id, BACKFILL_PER_FETCH).await? {
         let page = match pages.remove(&item.url) {
             Some(page) => Ok(page),
-            None => extract::fetch_content(crawler, &item.url).await,
+            None => crawler.fetch(&item.url).await,
         };
         match page {
             Ok(page) => {
@@ -391,7 +392,7 @@ async fn backfill(
 /// Give a feed's stored stubs their page, a few per fetch.
 async fn backfill_stubs(
     pool: &SqlitePool,
-    crawler: &reqwest::Client,
+    crawler: &extract::Crawler,
     feed_id: i64,
     is_stub: impl Fn(&str, &str) -> bool,
 ) -> Result<()> {
@@ -401,7 +402,7 @@ async fn backfill_stubs(
         if !is_stub(&item.url, &item.content) {
             continue;
         }
-        match extract::fetch_content(crawler, &item.url).await {
+        match crawler.fetch(&item.url).await {
             Ok(page) => {
                 if extract::is_summary_of(&item.content, &page.content) {
                     db::update_entry_content(pool, item.id, &page.content).await?;

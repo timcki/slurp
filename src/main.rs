@@ -50,17 +50,19 @@ async fn main() -> Result<()> {
             // Set up refresh trigger channel
             let (refresh_tx, refresh_rx) = tokio::sync::broadcast::channel::<Option<i64>>(16);
 
+            let crawler = extract::Crawler::new(config.fetcher.flaresolverr_url.as_deref())?;
             let state = server::AppState {
                 pool: pool.clone(),
                 api_key: config.server.api_key.clone(),
                 refresh_trigger: Some(refresh_tx),
+                crawler: crawler.clone(),
             };
 
             let app = server::router(state);
             let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
             tracing::info!("listening on {}", config.server.bind);
 
-            tokio::spawn(fetcher::run(pool, config.fetcher.interval_minutes, refresh_rx));
+            tokio::spawn(fetcher::run(pool, crawler, config.fetcher.interval_minutes, refresh_rx));
 
             axum::serve(listener, app).await?;
         }

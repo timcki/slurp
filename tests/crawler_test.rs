@@ -55,6 +55,10 @@ async fn serve_site() -> String {
     base
 }
 
+fn crawler() -> slurp::extract::Crawler {
+    slurp::extract::Crawler::new(None).unwrap()
+}
+
 async fn add_feed(pool: &SqlitePool, url: &str, crawler: bool, decided: bool) {
     sqlx::query("INSERT INTO feeds (id, url, group_id, crawler, crawler_decided) VALUES (1, ?, 1, ?, ?)")
         .bind(url)
@@ -80,7 +84,7 @@ async fn a_feed_of_summaries_starts_crawling() {
     let base = serve_site().await;
     add_feed(&pool, &format!("{base}/summaries"), false, false).await;
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     assert_eq!(feed_setting(&pool).await, (true, true));
     for guid in ["post-1", "post-4"] {
@@ -96,7 +100,7 @@ async fn a_feed_of_whole_articles_is_left_alone() {
     let base = serve_site().await;
     add_feed(&pool, &format!("{base}/full"), false, false).await;
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     assert_eq!(feed_setting(&pool).await, (false, true));
     assert_eq!(item(&pool, "post-1").await.1, 0);
@@ -108,7 +112,7 @@ async fn a_setting_made_by_hand_is_kept() {
     let base = serve_site().await;
     add_feed(&pool, &format!("{base}/summaries"), false, true).await;
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     assert_eq!(feed_setting(&pool).await, (false, true));
     assert!(item(&pool, "post-1").await.0.contains("A short teaser"));
@@ -143,7 +147,7 @@ async fn a_feed_that_links_elsewhere_is_left_alone() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     add_feed(&pool, &url, false, false).await;
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     assert_eq!(feed_setting(&pool).await, (false, true));
 }
@@ -173,7 +177,7 @@ async fn a_reading_lists_stubs_get_their_page() {
             .unwrap();
     }
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     let (content, crawled) = item(&pool, "post-1").await;
     assert!(content.contains("second law of thermodynamics"), "{content}");
@@ -199,7 +203,7 @@ async fn a_link_blogs_notes_are_not_stubs() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     add_feed(&pool, &url, false, true).await;
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     assert_eq!(item(&pool, "post-1").await, ("<p>A short note on this.</p>".to_string(), 0));
 }
@@ -217,10 +221,76 @@ async fn stored_entries_catch_up_once_their_feed_crawls() {
             .unwrap();
     }
 
-    slurp::fetcher::fetch_single(&pool, 1).await.unwrap();
+    slurp::fetcher::fetch_single(&pool, &crawler(), 1).await.unwrap();
 
     let (content, crawled) = item(&pool, "old").await;
     assert!(content.contains("second law of thermodynamics"));
     assert_eq!(crawled, 1);
     assert_eq!(item(&pool, "gone").await, ("A short teaser.".to_string(), 2));
+}
+
+/// A site whose pages refuse slurp (/walled), have no article until their
+/// scripts run (/script), or are missing (/missing), and a FlareSolverr
+/// stand-in at /v1 that answers with the article, or fails for /stuck.
+/// Returns the site's address and how many times the solver was asked.
+async fn serve_walled_site() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let page = format!(
+        "<html><head><title>Post</title></head><body><article><h1>Post</h1>{}</article></body></html>",
+        format!("<p>{SENTENCE}</p>").repeat(8)
+    );
+    let solve = move |axum::Json(request): axum::Json<serde_json::Value>| {
+        let page = page.clone();
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(request["cmd"], "request.get");
+            let url = request["url"].as_str().unwrap().to_string();
+            axum::Json(if url.ends_with("/stuck") {
+                serde_json::json!({"status": "error", "message": "Challenge not solved"})
+            } else {
+                serde_json::json!({"status": "ok", "message": "",
+                    "solution": {"url": url, "status": 200, "response": page}})
+            })
+        }
+    };
+    let app = axum::Router::new()
+        .route("/v1", axum::routing::post(solve))
+        .route("/walled", axum::routing::get(|| async { axum::http::StatusCode::FORBIDDEN }))
+        .route("/stuck", axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))
+        .route(
+            "/script",
+            axum::routing::get(|| async { axum::response::Html("<html><body><div id=\"app\"></div></body></html>") }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, asked)
+}
+
+#[tokio::test]
+async fn pages_that_refuse_slurp_come_through_the_solver() {
+    use std::sync::atomic::Ordering;
+    let (base, asked) = serve_walled_site().await;
+    let plain = crawler();
+    let solving = slurp::extract::Crawler::new(Some(&format!("{base}/v1"))).unwrap();
+
+    assert!(plain.fetch(&format!("{base}/walled")).await.is_err());
+    assert!(plain.fetch(&format!("{base}/script")).await.is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    for path in ["walled", "script"] {
+        let page = solving.fetch(&format!("{base}/{path}")).await.unwrap();
+        assert!(page.content.contains("second law of thermodynamics"), "{path}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+    // a missing page is not the solver's business.
+    assert!(solving.fetch(&format!("{base}/missing")).await.is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+    // when the solver fails too, both reasons are told.
+    let error = format!("{:#}", solving.fetch(&format!("{base}/stuck")).await.unwrap_err());
+    assert!(error.contains("503") && error.contains("Challenge not solved"), "{error}");
 }

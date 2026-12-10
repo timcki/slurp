@@ -7,7 +7,7 @@ use axum::{
 use std::collections::HashMap;
 use tracing::warn;
 
-use crate::{db, extract};
+use crate::db;
 use crate::server::AppState;
 use super::types::*;
 
@@ -493,12 +493,7 @@ pub async fn fetch_entry_content(
             }),
         ))?;
 
-    let page = async {
-        let client = extract::client()?;
-        extract::fetch_content(&client, &entry.url).await
-    }
-    .await
-    .map_err(|e| {
+    let page = state.crawler.fetch(&entry.url).await.map_err(|e| {
         warn!(entry_id = id, url = %entry.url, "content fetch failed: {e:#}");
         (
             StatusCode::BAD_GATEWAY,
