@@ -79,7 +79,7 @@ impl Crawler {
             Err(e) => return Err(e),
         };
         let short = match direct {
-            Ok(page) if word_count(&page.content) >= SOLVE_BELOW_WORDS => return Ok(page),
+            Ok(page) if !is_bare(&page.content) => return Ok(page),
             Ok(page) => Ok(page),
             Err(e) => Err(e),
         };
@@ -210,6 +210,12 @@ pub fn extract(html: &str, url: &str) -> Result<Page> {
         .filter(|image| matches!(image.scheme(), "http" | "https"))
         .map(|image| image.to_string());
     Ok(Page { content: content.to_string(), image })
+}
+
+/// Whether a piece of HTML is too short to be an article: a line, a link,
+/// or a page's frame without the text its scripts put in.
+pub fn is_bare(html: &str) -> bool {
+    word_count(html) < SOLVE_BELOW_WORDS
 }
 
 /// How many words of text a piece of HTML holds, markup left out.

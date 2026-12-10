@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::db;
+use crate::{db, extract};
 
 // ---------------------------------------------------------------------------
 // Response types
@@ -269,6 +269,9 @@ pub struct EntryResponse {
     pub tags: Vec<String>,
     /// Full feed shape, identical to a `/v1/feeds` element.
     pub feed: FeedResponse,
+    /// Not Miniflux's: slurp could not read the article's page and has
+    /// little more than a link, so a client may as well open the page.
+    pub unreadable: bool,
 }
 
 impl From<db::EntryRow> for EntryResponse {
@@ -276,6 +279,8 @@ impl From<db::EntryRow> for EntryResponse {
         let status = if e.is_read == 1 { "read" } else { "unread" }.to_string();
 
         let reading_time = reading_time(&e.content);
+        // a page that is yet to be fetched may still bring the article.
+        let unreadable = e.crawled == 2 && extract::is_bare(&e.content);
 
         Self {
             id: e.id,
@@ -306,6 +311,7 @@ impl From<db::EntryRow> for EntryResponse {
                 e.feed_crawler,
                 CategoryResponse::plain(e.category_id, e.category_title),
             ),
+            unreadable,
         }
     }
 }

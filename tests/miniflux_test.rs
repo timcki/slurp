@@ -902,3 +902,30 @@ async fn test_entry_picture_is_an_image_enclosure_and_is_backfilled() {
     let (_, json) = get_json(&app, "/v1/entries/2").await;
     assert_eq!(json["enclosures"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn test_entry_is_unreadable_once_its_page_failed() {
+    let pool = setup_test_db().await;
+    insert_test_data(&pool).await;
+    let long = "<p>word </p>".repeat(120);
+    sqlx::query("UPDATE items SET content = ?, changed_at = 5 WHERE id = 3").bind(&long).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE items SET changed_at = 5 WHERE id = 1").execute(&pool).await.unwrap();
+    let app = make_app(pool.clone());
+
+    // not tried yet: the page may still bring the article.
+    let (_, json) = get_json(&app, "/v1/entries/1").await;
+    assert_eq!(json["unreadable"], false);
+
+    slurp::db::set_item_crawled(&pool, 1, false).await.unwrap();
+    slurp::db::set_item_crawled(&pool, 3, false).await.unwrap();
+    let (_, json) = get_json(&app, "/v1/entries/1").await;
+    assert_eq!(json["unreadable"], true);
+    // the feed's own text is there to read.
+    let (_, json) = get_json(&app, "/v1/entries/3").await;
+    assert_eq!(json["unreadable"], false);
+
+    // a client syncing what changed hears of it.
+    let (_, json) = get_json(&app, "/v1/entries?after=10").await;
+    let ids: Vec<i64> = json["entries"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect();
+    assert!(ids.contains(&1), "{ids:?}");
+}

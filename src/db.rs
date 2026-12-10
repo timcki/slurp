@@ -356,6 +356,8 @@ pub struct EntryRow {
     pub published_at: Option<i64>,
     pub created_at: i64,
     pub changed_at: i64,
+    /// Whether the entry's page was fetched: 0 not yet, 1 fetched, 2 failed.
+    pub crawled: i64,
     // join fields
     pub feed_title: String,
     pub feed_url: String,
@@ -373,7 +375,7 @@ pub struct EntryRow {
 /// Column list shared by every EntryRow query, so the nested feed object can
 /// never drift out of sync with FeedResponse.
 const ENTRY_SELECT: &str = "SELECT i.id, i.feed_id, i.title, i.author, i.content, i.url, i.image_url, i.is_read, i.is_starred, \
-     i.published_at, i.created_at, i.changed_at, \
+     i.published_at, i.created_at, i.changed_at, i.crawled, \
      f.title AS feed_title, f.url AS feed_url, f.site_url AS feed_site_url, \
      f.last_fetched_at AS feed_checked_at, f.favicon_id AS feed_favicon_id, \
      f.crawler AS feed_crawler, \
@@ -766,7 +768,9 @@ pub async fn get_recent_item_contents(pool: &SqlitePool, feed_id: i64, limit: i6
 
 /// Record that an entry's page was fetched, or that fetching it failed.
 pub async fn set_item_crawled(pool: &SqlitePool, id: i64, fetched: bool) -> Result<()> {
-    sqlx::query("UPDATE items SET crawled = ? WHERE id = ?")
+    // a failure changes what clients are told (`unreadable`), so it moves
+    // changed_at for incremental sync to pick it up.
+    sqlx::query("UPDATE items SET crawled = ?1, changed_at = CASE WHEN ?1 = 2 THEN unixepoch() ELSE changed_at END WHERE id = ?2")
         .bind(if fetched { 1 } else { 2 })
         .bind(id)
         .execute(pool)
@@ -776,7 +780,7 @@ pub async fn set_item_crawled(pool: &SqlitePool, id: i64, fetched: bool) -> Resu
 
 /// The same, for an entry known by its guid.
 pub async fn set_guid_crawled(pool: &SqlitePool, guid: &str, fetched: bool) -> Result<()> {
-    sqlx::query("UPDATE items SET crawled = ? WHERE guid = ?")
+    sqlx::query("UPDATE items SET crawled = ?1, changed_at = CASE WHEN ?1 = 2 THEN unixepoch() ELSE changed_at END WHERE guid = ?2")
         .bind(if fetched { 1 } else { 2 })
         .bind(guid)
         .execute(pool)
