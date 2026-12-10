@@ -237,9 +237,11 @@ pub async fn create_feed(
     category_id: i64,
     crawler: bool,
 ) -> Result<i64> {
-    let result = sqlx::query("INSERT INTO feeds (url, group_id, crawler) VALUES (?, ?, ?)")
+    // asking for the crawler settles it; otherwise the fetcher decides.
+    let result = sqlx::query("INSERT INTO feeds (url, group_id, crawler, crawler_decided) VALUES (?, ?, ?, ?)")
         .bind(feed_url)
         .bind(category_id)
+        .bind(crawler)
         .bind(crawler)
         .execute(pool)
         .await?;
@@ -271,6 +273,8 @@ pub async fn update_feed(
     }
     if crawler.is_some() {
         sets.push("crawler = ?");
+        // the user's choice stands; the fetcher no longer decides.
+        sets.push("crawler_decided = 1");
     }
     if sets.is_empty() {
         return Ok(false);
@@ -597,17 +601,19 @@ pub struct FetcherFeed {
     pub url: String,
     pub favicon_id: Option<i64>,
     pub crawler: bool,
+    /// False until the user or the fetcher has settled `crawler`.
+    pub crawler_decided: bool,
 }
 
 pub async fn get_all_feeds(pool: &SqlitePool) -> Result<Vec<FetcherFeed>> {
-    let feeds = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id, crawler FROM feeds")
+    let feeds = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id, crawler, crawler_decided FROM feeds")
         .fetch_all(pool)
         .await?;
     Ok(feeds)
 }
 
 pub async fn get_single_feed_for_fetch(pool: &SqlitePool, feed_id: i64) -> Result<Option<FetcherFeed>> {
-    let feed = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id, crawler FROM feeds WHERE id = ?")
+    let feed = sqlx::query_as::<_, FetcherFeed>("SELECT id, url, favicon_id, crawler, crawler_decided FROM feeds WHERE id = ?")
         .bind(feed_id)
         .fetch_optional(pool)
         .await?;
@@ -698,6 +704,58 @@ pub async fn item_exists(pool: &SqlitePool, guid: &str) -> Result<bool> {
         .fetch_optional(pool)
         .await?;
     Ok(row.is_some())
+}
+
+/// Settle whether a feed crawls, from the fetcher's own check.
+pub async fn decide_feed_crawler(pool: &SqlitePool, feed_id: i64, crawler: bool) -> Result<()> {
+    // a choice the user made in the meantime wins.
+    sqlx::query("UPDATE feeds SET crawler = ?, crawler_decided = 1 WHERE id = ? AND crawler_decided = 0")
+        .bind(crawler)
+        .bind(feed_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// An entry whose page has not been fetched yet.
+#[derive(sqlx::FromRow)]
+pub struct UncrawledItem {
+    pub id: i64,
+    pub url: String,
+    pub content: String,
+}
+
+/// A feed's entries that still wait for their page, unread and newest first.
+pub async fn get_uncrawled_items(pool: &SqlitePool, feed_id: i64, limit: i64) -> Result<Vec<UncrawledItem>> {
+    let items = sqlx::query_as::<_, UncrawledItem>(
+        "SELECT id, url, content FROM items WHERE feed_id = ? AND crawled = 0 AND url != '' \
+         ORDER BY is_read, published_at DESC LIMIT ?",
+    )
+    .bind(feed_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(items)
+}
+
+/// Record that an entry's page was fetched, or that fetching it failed.
+pub async fn set_item_crawled(pool: &SqlitePool, id: i64, fetched: bool) -> Result<()> {
+    sqlx::query("UPDATE items SET crawled = ? WHERE id = ?")
+        .bind(if fetched { 1 } else { 2 })
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The same, for an entry known by its guid.
+pub async fn set_guid_crawled(pool: &SqlitePool, guid: &str, fetched: bool) -> Result<()> {
+    sqlx::query("UPDATE items SET crawled = ? WHERE guid = ?")
+        .bind(if fetched { 1 } else { 2 })
+        .bind(guid)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Replace an entry's content, e.g. with the full article from its page.

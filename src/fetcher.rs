@@ -1,6 +1,7 @@
 use anyhow::Result;
 use base64::Engine;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast};
@@ -83,7 +84,15 @@ pub async fn run(
     }
 }
 
-async fn fetch_single(pool: &SqlitePool, feed_id: i64) -> Result<()> {
+/// How many of a feed's entries are compared with their pages to decide
+/// whether the feed only publishes summaries.
+const PROBE_ENTRIES: usize = 3;
+/// How many stored entries of a crawling feed get their page per fetch, so
+/// that catching up on a long history is spread over many cycles.
+const BACKFILL_PER_FETCH: i64 = 25;
+
+/// Fetch one feed now.
+pub async fn fetch_single(pool: &SqlitePool, feed_id: i64) -> Result<()> {
     let feed = db::get_single_feed_for_fetch(pool, feed_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("feed {feed_id} not found"))?;
@@ -184,6 +193,50 @@ async fn fetch_feed(
     }
 
     let crawler = extract::client()?;
+
+    // a feed whose crawler setting nobody settled: compare what it publishes
+    // for its newest entries with their pages. the pages are kept, so that
+    // an entry probed here is not fetched again below.
+    let mut pages: HashMap<String, extract::Page> = HashMap::new();
+    let mut crawl = feed.crawler;
+    if !feed.crawler_decided {
+        let site = if site_url.is_empty() { feed.url.as_str() } else { site_url.as_str() };
+        let mut probed = 0;
+        let mut summaries = 0;
+        for entry in &parsed.entries {
+            if probed == PROBE_ENTRIES {
+                break;
+            }
+            let Some(url) = entry.links.first().map(|l| l.href.clone()) else { continue };
+            if !extract::same_site(&url, site) {
+                continue;
+            }
+            let content = entry
+                .content
+                .as_ref()
+                .and_then(|c| c.body.as_deref())
+                .or_else(|| entry.summary.as_ref().map(|s| s.content.as_str()))
+                .unwrap_or_default();
+            probed += 1;
+            match extract::fetch_content(&crawler, &url).await {
+                Ok(page) => {
+                    if extract::is_summary_of(content, &page.content) {
+                        summaries += 1;
+                    }
+                    pages.insert(url, page);
+                }
+                Err(e) => warn!(feed_id = feed.id, %url, "crawler probe failed: {e:#}"),
+            }
+        }
+        // an empty feed is asked again once it has entries. one that links
+        // elsewhere, or whose pages cannot be read, stays as it publishes.
+        if !parsed.entries.is_empty() {
+            crawl = summaries * 2 > probed;
+            info!(feed_id = feed.id, probed, summaries, crawl, "decided whether to crawl");
+            db::decide_feed_crawler(pool, feed.id, crawl).await?;
+        }
+    }
+
     for entry in parsed.entries {
         let guid = entry.id;
         let entry_title = entry.title.map(|t| t.content).unwrap_or_default();
@@ -209,11 +262,15 @@ async fn fetch_feed(
 
         // only crawl entries we have not stored yet: one page load per
         // article, not one per fetch cycle.
-        let content = if feed.crawler
-            && !url.is_empty()
-            && !db::item_exists(pool, &guid).await?
-        {
-            match extract::fetch_content(&crawler, &url).await {
+        let is_new = crawl && !url.is_empty() && !db::item_exists(pool, &guid).await?;
+        let mut fetched = None;
+        let content = if is_new {
+            let page = match pages.remove(&url) {
+                Some(page) => Ok(page),
+                None => extract::fetch_content(&crawler, &url).await,
+            };
+            fetched = Some(page.is_ok());
+            match page {
                 Ok(page) => {
                     // the extracted article often lacks the lead picture
                     // the feed's own content had; the page names it.
@@ -243,9 +300,50 @@ async fn fetch_feed(
             published_at,
         )
         .await?;
+        if let Some(fetched) = fetched {
+            db::set_guid_crawled(pool, &guid, fetched).await?;
+        }
+    }
+
+    if crawl {
+        backfill(pool, &crawler, feed.id, pages).await?;
     }
 
     info!(feed_id = feed.id, "done");
+    Ok(())
+}
+
+/// Give entries stored before their feed started crawling their pages, a
+/// few per fetch. `pages` are ones already downloaded in this fetch.
+async fn backfill(
+    pool: &SqlitePool,
+    crawler: &reqwest::Client,
+    feed_id: i64,
+    mut pages: HashMap<String, extract::Page>,
+) -> Result<()> {
+    for item in db::get_uncrawled_items(pool, feed_id, BACKFILL_PER_FETCH).await? {
+        let page = match pages.remove(&item.url) {
+            Some(page) => Ok(page),
+            None => extract::fetch_content(crawler, &item.url).await,
+        };
+        match page {
+            Ok(page) => {
+                // keep what is stored when the page offers no more, e.g. an
+                // entry that was crawled before this was tracked.
+                if extract::word_count(&page.content) > extract::word_count(&item.content) {
+                    db::update_entry_content(pool, item.id, &page.content).await?;
+                }
+                if let Some(image) = &page.image {
+                    db::set_entry_image_if_missing(pool, item.id, image).await?;
+                }
+                db::set_item_crawled(pool, item.id, true).await?;
+            }
+            Err(e) => {
+                warn!(feed_id, url = %item.url, "content fetch failed: {e:#}");
+                db::set_item_crawled(pool, item.id, false).await?;
+            }
+        }
+    }
     Ok(())
 }
 

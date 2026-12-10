@@ -79,9 +79,75 @@ pub fn extract(html: &str, url: &str) -> Result<Page> {
     Ok(Page { content: content.to_string(), image })
 }
 
+/// How many words of text a piece of HTML holds, markup left out.
+pub fn word_count(html: &str) -> usize {
+    let mut text = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.split_whitespace().count()
+}
+
+/// Whether what a feed published for an entry is only a part of the article
+/// on its page: the page holds at least twice the words, and enough more
+/// that a short post with a longer footer does not count.
+pub fn is_summary_of(feed_content: &str, page_content: &str) -> bool {
+    let feed = word_count(feed_content);
+    let page = word_count(page_content);
+    page >= feed * 2 && page >= feed + 150
+}
+
+/// Whether two addresses are on the same site: the same host, give or take
+/// a `www.`, or one a subdomain of the other. A link blog or an aggregator
+/// points at other people's pages, which must not replace its own words.
+pub fn same_site(a: &str, b: &str) -> bool {
+    fn host(url: &str) -> Option<String> {
+        let host = Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+        Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+    }
+    match (host(a), host(b)) {
+        (Some(a), Some(b)) => a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_words_without_markup() {
+        assert_eq!(word_count("<p class=\"a b c\">one two</p><p>three</p>"), 3);
+        assert_eq!(word_count(""), 0);
+    }
+
+    #[test]
+    fn tells_a_summary_from_the_whole_article() {
+        let teaser = "<p>A short teaser of the piece. Read more</p>";
+        let article = "<p>word </p>".repeat(900);
+        assert!(is_summary_of(teaser, &article));
+        // the feed already carries the article.
+        assert!(!is_summary_of(&article, &article));
+        // a short post whose page adds little, e.g. a paywall's teaser.
+        assert!(!is_summary_of(teaser, &"<p>word </p>".repeat(60)));
+    }
+
+    #[test]
+    fn knows_a_site_from_its_hosts() {
+        assert!(same_site("https://www.example.com/a", "https://example.com/feed"));
+        assert!(same_site("https://example.com/a", "https://feeds.example.com/rss"));
+        assert!(!same_site("https://example.org/a", "https://news.ycombinator.com/"));
+        assert!(!same_site("not a url", "https://example.com/"));
+    }
 
     #[test]
     fn extracts_the_article_and_drops_the_chrome() {

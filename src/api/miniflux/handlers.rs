@@ -520,7 +520,10 @@ pub async fn fetch_entry_content(
                     }),
                 )
             })?;
-        // best effort: the article is what was asked for.
+        // best effort, like the picture: the article is what was asked for.
+        if let Err(e) = db::set_item_crawled(&state.pool, id, true).await {
+            warn!(entry_id = id, "could not record the content fetch: {e:#}");
+        }
         if let Some(image) = &page.image
             && let Err(e) = db::set_entry_image_if_missing(&state.pool, id, image).await
         {
