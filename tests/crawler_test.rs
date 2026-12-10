@@ -229,8 +229,9 @@ async fn stored_entries_catch_up_once_their_feed_crawls() {
     assert_eq!(item(&pool, "gone").await, ("A short teaser.".to_string(), 2));
 }
 
-/// A site whose pages refuse slurp (/walled), have no article until their
-/// scripts run (/script), or are missing (/missing), and a FlareSolverr
+/// A site whose pages refuse slurp (/walled), have no article or only a
+/// line of one until their scripts run (/script, /frame), or are missing
+/// (/missing), and a FlareSolverr
 /// stand-in at /v1 that answers with the article, or fails for /stuck.
 /// Returns the site's address and how many times the solver was asked.
 async fn serve_walled_site() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -262,6 +263,12 @@ async fn serve_walled_site() -> (String, std::sync::Arc<std::sync::atomic::Atomi
         .route("/walled", axum::routing::get(|| async { axum::http::StatusCode::FORBIDDEN }))
         .route("/stuck", axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))
         .route(
+            "/frame",
+            axum::routing::get(|| async {
+                axum::response::Html(format!("<html><body><article><h1>Post</h1><p>{SENTENCE}</p></article></body></html>"))
+            }),
+        )
+        .route(
             "/script",
             axum::routing::get(|| async { axum::response::Html("<html><body><div id=\"app\"></div></body></html>") }),
         );
@@ -280,15 +287,19 @@ async fn pages_that_refuse_slurp_come_through_the_solver() {
     assert!(plain.fetch(&format!("{base}/script")).await.is_err());
     assert_eq!(asked.load(Ordering::SeqCst), 0);
 
-    for path in ["walled", "script"] {
+    let frame = plain.fetch(&format!("{base}/frame")).await.unwrap();
+    assert!(slurp::extract::word_count(&frame.content) < 50);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    for path in ["walled", "script", "frame"] {
         let page = solving.fetch(&format!("{base}/{path}")).await.unwrap();
-        assert!(page.content.contains("second law of thermodynamics"), "{path}");
+        assert!(slurp::extract::word_count(&page.content) > 150, "{path}");
     }
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
 
     // a missing page is not the solver's business.
     assert!(solving.fetch(&format!("{base}/missing")).await.is_err());
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
 
     // when the solver fails too, both reasons are told.
     let error = format!("{:#}", solving.fetch(&format!("{base}/stuck")).await.unwrap_err());

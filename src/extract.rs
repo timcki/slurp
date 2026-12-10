@@ -53,6 +53,9 @@ pub struct Crawler {
 
 /// How long the solver may take over a page, and how long we wait for it.
 const SOLVER_TIMEOUT: Duration = Duration::from_secs(60);
+/// An article this short is likely the page's frame, with the text still to
+/// be put in by its scripts.
+const SOLVE_BELOW_WORDS: usize = 50;
 
 impl Crawler {
     /// `solver` is the address of a FlareSolverr api, such as
@@ -69,19 +72,27 @@ impl Crawler {
         let Some(solver) = &self.solver else {
             return fetch_content(&self.client, url).await;
         };
-        let error = match download(&self.client, url).await {
-            Ok((html, final_url)) => match parse(html, final_url).await {
-                Ok(page) => return Ok(page),
-                // the article may only appear once the page's scripts run.
-                Err(e) => e,
-            },
-            Err(e) if is_refusal(&e) => e,
+        // the article may only appear once the page's scripts run.
+        let direct = match download(&self.client, url).await {
+            Ok((html, final_url)) => parse(html, final_url).await,
+            Err(e) if is_refusal(&e) => Err(e),
             Err(e) => return Err(e),
         };
-        let (html, final_url) = solve(&self.client, solver, url)
-            .await
-            .map_err(|e| error.context(format!("and the solver failed: {e:#}")))?;
-        parse(html, final_url).await.context("page from the solver")
+        let short = match direct {
+            Ok(page) if word_count(&page.content) >= SOLVE_BELOW_WORDS => return Ok(page),
+            Ok(page) => Ok(page),
+            Err(e) => Err(e),
+        };
+        let solved = match solve(&self.client, solver, url).await {
+            Ok((html, final_url)) => parse(html, final_url).await.context("page from the solver"),
+            Err(e) => Err(e.context("the solver failed")),
+        };
+        match (short, solved) {
+            (Ok(short), Ok(solved)) if word_count(&solved.content) <= word_count(&short.content) => Ok(short),
+            (_, Ok(solved)) => Ok(solved),
+            (Ok(short), Err(_)) => Ok(short),
+            (Err(direct), Err(solved)) => Err(anyhow::anyhow!("{direct:#}; and {solved:#}")),
+        }
     }
 }
 
